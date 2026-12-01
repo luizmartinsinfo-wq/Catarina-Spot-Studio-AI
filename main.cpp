@@ -487,6 +487,93 @@ class Studio:public QMainWindow{
   if(a==first&&b==last-1)return false;
   c.trim=double(a)/c.rate;c.length=double(b-a+1)/c.rate;c.fadeIn=std::min(c.fadeIn,c.length/2);c.fadeOut=std::min(c.fadeOut,c.length/2);return true;
  }
+ // Detect only sustained, very quiet regions. Source PCM remains immutable.
+ static std::vector<Clip> compactVoice(const Clip& source,double minimum,double keep,double thresholdDb,double& removed,int& cuts){
+  removed=0;cuts=0;if(source.track!=0||source.rate<1||source.channels<1)return {source};
+  const int first=int(source.trim*source.rate),last=std::min(int(source.pcm.size()/source.channels),first+int(source.duration()*source.rate));
+  const int block=std::max(1,source.rate/100),minFrames=int(minimum*source.rate),keepFrames=int(keep*source.rate);
+  const float limit=amp(thresholdDb);const auto& pcm=source.pcm;
+  std::vector<std::pair<int,int>> gaps;
+  int silence=-1;
+  for(int a=first;a<last;a+=block){
+   int b=std::min(a+block,last);double power=0;float peak=0;
+   for(int j=a;j<b;j++)for(int ch=0;ch<source.channels;ch++){float x=pcm[j*source.channels+ch];power+=double(x)*x;peak=std::max(peak,std::abs(x));}
+   bool quiet=std::sqrt(power/std::max(1,(b-a)*source.channels))<limit&&peak<limit*2.5;
+   if(quiet){if(silence<0)silence=a;}
+   else if(silence>=0){if(silence>first&&a-silence>=minFrames&&a-silence>keepFrames&&gaps.size()<40){
+     int left=silence+keepFrames/2,right=a-(keepFrames-keepFrames/2);if(right>left)gaps.emplace_back(left,right);
+    }silence=-1;}
+  }
+  if(gaps.empty())return {source};
+  std::vector<Clip> parts;int cursor=first;double position=source.start;
+  auto append=[&](int a,int b,bool final){
+   if(b<=a)return;Clip c=source;c.start=position;c.trim=double(a)/source.rate;c.length=double(b-a)/source.rate;
+   c.fadeIn=std::min(a==first?source.fadeIn:.008,c.length/2);c.fadeOut=std::min(final?source.fadeOut:.008,c.length/2);
+   parts.push_back(c);position+=c.duration();
+  };
+  for(auto gap:gaps){append(cursor,gap.first,false);removed+=double(gap.second-gap.first)/source.rate;cuts++;cursor=gap.second;}
+  append(cursor,last,true);return parts;
+ }
+ // Keep the original source ending. Search plausible crossfade positions using
+ // waveform continuity; this is not a beat tracker and the splice may be audible.
+ static bool naturalBed(std::vector<Clip>& audio,double tail,QString& error){
+  double voiceEnd=projectEnd(audio,true);if(voiceEnd<=0){error="Adicione uma locução primeiro.";return false;}
+  auto it=std::find_if(audio.begin(),audio.end(),[](const Clip& c){return c.track==1;});
+  if(it==audio.end()){error="Não há trilha importada.";return false;}
+  Clip bed=*it;double duration=double(bed.pcm.size()/bed.channels)/bed.rate,end=std::min(double(LIMIT),voiceEnd+tail);
+  if(duration<.5||end<.5||end/duration>80){error="Trilha ou duração inadequada para o encerramento original.";return false;}
+  bed.automation.clear();bed.fadeIn=bed.fadeOut=0;
+  std::vector<Clip> parts;
+  auto add=[&](double start,double trim,double length,double fi,double fo){Clip c=bed;c.start=start;c.trim=trim;c.length=length;c.fadeIn=fi;c.fadeOut=fo;parts.push_back(std::move(c));};
+  if(end<=duration+.000001&&std::abs(end-duration)<.015){add(0,0,duration,0,0);}
+  else{
+   double overlap=std::min({.18,duration*.12,end*.12}),tailLen=std::min({5.,duration*.55,end*.55});
+   // Choose a tail length that best matches the waveform at the overlap.
+   const auto& pcm=bed.pcm;
+   auto sample=[&](double sec,int ch){int frame=std::clamp(int(sec*bed.rate),0,int(pcm.size()/bed.channels)-1);return double(pcm[frame*bed.channels+ch]);};
+   double best=1e99,chosen=tailLen;
+   double lo=std::min(tailLen,std::max(overlap*2,1.2)),hi=std::min({7.,duration*.72,end*.72});
+   for(double t=lo;t<=hi+.000001;t+=.05){
+    double prefix=end-t+overlap;if(prefix<=overlap||t<=overlap)continue;
+    double segment=std::max(.2,duration-t);double stride=std::max(.1,segment-overlap);
+    double bodyStart=0;
+    if(prefix>segment){double repeats=std::ceil((prefix-segment)/stride);bodyStart=repeats*stride;}
+    double sourceAt=prefix-bodyStart-overlap;
+    if(sourceAt<0||sourceAt+overlap>duration)continue;
+    double err=0,energy=0;
+    for(int n=0;n<64;n++){double off=overlap*n/64.;for(int ch=0;ch<bed.channels;ch++){double x=sample(sourceAt+off,ch),y=sample(duration-t+off,ch);err+=(x-y)*(x-y);energy+=x*x+y*y;}}
+    double score=err/(energy+1e-6)+.03*energy/128.;if(score<best){best=score;chosen=t;}
+   }
+   tailLen=chosen;double prefix=end-tailLen+overlap,segment=std::max(.2,duration-tailLen),stride=std::max(.1,segment-overlap);
+   for(double start=0;start<prefix-.00001;start+=stride){
+    double len=std::min(segment,prefix-start);
+    if(len<=0||parts.size()>100){error="Não foi possível encaixar a trilha.";return false;}
+    bool lastPart=start+len>=prefix-.00001;
+    add(start,0,len,start==0?0:std::min(overlap,len/2),std::min(overlap,len/2));
+    if(lastPart)break;
+   }
+   add(end-tailLen,duration-tailLen,tailLen,std::min(overlap,tailLen/2),0);
+  }
+  audio.erase(std::remove_if(audio.begin(),audio.end(),[](const Clip& c){return c.track==1;}),audio.end());
+  audio.insert(audio.end(),parts.begin(),parts.end());return true;
+ }
+ void compactSelectedVoice(){
+  int index=selectedClip();if(index<0||clips[size_t(index)].track!=0){msg("Selecione uma locução na edição.");return;}
+  QDialog d(this);d.setWindowTitle("Reduzir pausas da voz");auto*l=new QVBoxLayout(&d);l->addWidget(heading("Remoção inteligente de pausas",20));l->addWidget(muted("Detecta regiões muito silenciosas no interior da locução. Mantém pausas naturais; outras pistas permanecem na mesma posição."));
+  auto*f=new QFormLayout;l->addLayout(f);auto*minimum=spin(f,"Pausa mínima (s)",.25,2,.5);minimum->setDecimals(2);auto*keep=spin(f,"Pausa preservada (s)",.12,.8,.24);keep->setDecimals(2);auto*level=spin(f,"Limite de silêncio (dBFS)",-60,-35,-48);
+  auto*row=new QHBoxLayout;l->addLayout(row);row->addStretch();smallButton(row,"Cancelar",[&]{d.reject();});smallButton(row,"Analisar",[&]{if(keep->value()<minimum->value())d.accept();else QMessageBox::information(&d,"Pausas","A pausa preservada deve ser menor que a mínima.");});
+  if(d.exec()!=QDialog::Accepted)return;
+  double removed=0;int cuts=0;auto parts=compactVoice(clips[size_t(index)],minimum->value(),keep->value(),level->value(),removed,cuts);
+  if(!cuts){msg("Nenhuma pausa interna acima do limite.");return;}
+  if(QMessageBox::question(this,"Confirmar edição",QString("%1 pausa(s) detectada(s). Redução de %2 s. Aplicar? Outras pistas não serão deslocadas.").arg(cuts).arg(removed,0,'f',2))!=QMessageBox::Yes)return;
+  rememberEdit();clips.erase(clips.begin()+index);clips.insert(clips.begin()+index,parts.begin(),parts.end());refresh();selectEditorClip(index);saveCurrent();msg(QString("%1 pausa(s) reduzida(s); %2 s removidos.").arg(cuts).arg(removed,0,'f',2));
+ }
+ void finishMusic(){
+  auto next=clips;QString error;
+  if(!naturalBed(next,.8,error)){QMessageBox::warning(this,"Final musical",error);return;}
+  if(QMessageBox::question(this,"Final musical original","Ajustar a primeira trilha à duração da locução e preservar seu encerramento original? Os recortes e automações anteriores da trilha serão substituídos. Ouça a emenda após aplicar.")!=QMessageBox::Yes)return;
+  rememberEdit();clips=std::move(next);refresh();saveCurrent();play();
+ }
  static double projectEnd(const std::vector<Clip>& audio,bool voiceOnly=false){double end=0;for(auto&c:audio)if(!voiceOnly||c.track==0)end=std::max(end,c.start+c.duration());return end;}
  static bool fitBed(std::vector<Clip>& audio,double tail,QString& error){
   const double voiceEnd=projectEnd(audio,true);if(voiceEnd<=0){error="Adicione uma locução antes de ajustar a trilha.";return false;}
@@ -499,31 +586,33 @@ class Studio:public QMainWindow{
    Clip part=bed;part.start=start;part.length=std::min(segment,end-start);part.fadeIn=std::min(start==0?.15:.008,part.length/2);part.fadeOut=std::min(start+part.length>=end-.001?.8:.008,part.length/2);audio.push_back(std::move(part));
   }return true;
  }
- void localAutoMix(bool trimEdges,bool fitTrack,bool setVoicePreset){
+ void localAutoMix(bool trimEdges,bool fitTrack,bool setVoicePreset,bool compactPauses=false,bool naturalEnd=false){
   if(clips.empty()){msg("Importe ou gere áudio primeiro.");return;}
-  auto next=clips;int trims=0;
+  auto next=clips;int trims=0,pauses=0;double removed=0;
   if(trimEdges)for(auto&c:next)if(trimVoiceEdges(c))trims++;
+  if(compactPauses&&std::count_if(next.begin(),next.end(),[](const Clip& c){return c.track==0;})==1){auto it=std::find_if(next.begin(),next.end(),[](const Clip& c){return c.track==0;});auto parts=compactVoice(*it,.5,.24,-48,removed,pauses);if(pauses){auto index=std::distance(next.begin(),it);next.erase(it);next.insert(next.begin()+index,parts.begin(),parts.end());}}
   bool hasBed=std::any_of(next.begin(),next.end(),[](const Clip&c){return c.track==1;});
   QString note;
-  if(fitTrack&&hasBed&&!fitBed(next,.5,note)){QMessageBox::warning(this,"Auto Producer",note);return;}
+  if(fitTrack&&hasBed&&!(naturalEnd?naturalBed(next,.8,note):fitBed(next,.5,note))){QMessageBox::warning(this,"Auto Producer",note);return;}
   rememberEdit();clips=std::move(next);
   if(setVoicePreset)setProcessorPreset(preset->currentIndex());
   enabled->setChecked(true);duck->setChecked(true);master->setChecked(true);limiter->setChecked(true);
   refresh();tabs->setCurrentIndex(3);saveCurrent();play();
-  QMessageBox::information(this,"Auto Producer",QString("Mixagem preparada.\nDuração: %1 s (meta: %2 s).\n%3 locução(ões) com bordas de silêncio ajustadas.\n%4\nOs originais foram preservados; use Desfazer para reverter.").arg(projectEnd(clips),0,'f',2).arg(targetSeconds->value()).arg(trims).arg(hasBed?"Trilha local utilizada.":"Sem trilha: resultado somente com as pistas disponíveis."));
+  QMessageBox::information(this,"Auto Producer",QString("Mixagem preparada.\nDuração: %1 s (meta: %2 s).\n%3 locução(ões) com bordas de silêncio ajustadas.\n%4\nOs originais foram preservados; use Desfazer para reverter.").arg(projectEnd(clips),0,'f',2).arg(targetSeconds->value()).arg(trims).arg((hasBed?(fitTrack&&naturalEnd?QString("Final original da trilha preservado; confira a emenda."):QString("Trilha local utilizada.")):QString("Sem trilha: resultado somente com as pistas disponíveis."))+QString("\n%1 pausa(s) interna(s) reduzida(s); %2 s removidos.").arg(pauses).arg(removed,0,'f',2)));
  }
  void autoProducer(){
   QDialog d(this);d.setWindowTitle("AI Auto Producer");d.resize(570,450);auto*l=new QVBoxLayout(&d);l->setContentsMargins(22,20,22,20);l->addWidget(heading("✦  AI AUTO PRODUCER",23));l->addWidget(muted("Produza a locução pela IA e finalize com o motor de áudio local. Os arquivos originais permanecem intactos."));
   auto*source=new QComboBox;source->addItems({"Usar voz já inserida no editor (offline)","Gerar nova locução com o roteiro atual","Criar roteiro com IA e gerar nova locução"});if(text->toPlainText().trimmed().isEmpty()&&!brief->text().trimmed().isEmpty())source->setCurrentIndex(2);else if(projectEnd(clips,true)<=0)source->setCurrentIndex(1);
   l->addWidget(heading("Modo de produção",15));l->addWidget(source);
   auto*trim=new QCheckBox("Retirar silêncio no início e no final das locuções");trim->setChecked(true);l->addWidget(trim);
-  auto*fit=new QCheckBox("Ajustar a primeira trilha à voz, repetindo se necessário");fit->setChecked(true);l->addWidget(fit);
+  auto*compact=new QCheckBox("Reduzir pausas internas excessivas (quando há uma única locução)");compact->setChecked(true);l->addWidget(compact);
+  auto*fit=new QCheckBox("Ajustar a primeira trilha à voz, repetindo se necessário");fit->setChecked(true);l->addWidget(fit);auto*natural=new QCheckBox("Preservar final musical original (emenda automática)");natural->setChecked(true);l->addWidget(natural);connect(fit,&QCheckBox::toggled,natural,&QWidget::setEnabled);
   auto*pres=new QCheckBox("Aplicar preset de voz selecionado");pres->setChecked(true);l->addWidget(pres);
-  l->addWidget(muted("A trilha precisa estar importada. Se houver várias trilhas, o ajuste substitui seus recortes pelo primeiro áudio. Não gera música nova nem altera a velocidade da fala. A duração real será exibida ao final. A geração por API pode consumir créditos."));
+  l->addWidget(muted("A trilha precisa estar importada. Se houver várias trilhas, o ajuste substitui seus recortes pelo primeiro áudio. O final original substitui recortes e automações da trilha. Ouça a emenda musical. Não gera música nova nem altera a velocidade da fala. A duração real será exibida ao final. A geração por API pode consumir créditos."));
   auto*row=new QHBoxLayout;l->addStretch();l->addLayout(row);row->addStretch();smallButton(row,"Cancelar",[&]{d.reject();});smallButton(row,"Iniciar produção",[&]{d.accept();});
   if(d.exec()!=QDialog::Accepted)return;
   bool tr=trim->isChecked(),ft=fit->isChecked(),pr=pres->isChecked();int mode=source->currentIndex();
-  auto finish=[this,tr,ft,pr]{localAutoMix(tr,ft,pr);};
+  bool cp=compact->isChecked(),ne=natural->isChecked();auto finish=[this,tr,ft,pr,cp,ne]{localAutoMix(tr,ft,pr,cp,ne);};
   if(mode==0){if(projectEnd(clips,true)<=0){msg("Insira uma voz no editor primeiro.");return;}finish();return;}
   if(googleKey->text().trimmed().isEmpty()){apiError("Configure a API Google na engrenagem.");return;}
   if(mode==1){generateVoice(false,finish);return;}
@@ -1061,6 +1150,8 @@ class Studio:public QMainWindow{
  bool loadProject(QString path){if(path.isEmpty())return false;QFile f(path);if(!f.open(QIODevice::ReadOnly))return false;auto doc=QJsonDocument::fromJson(f.readAll());if(!doc.isObject()){msg("Projeto inválido.");return false;}auto o=doc.object();std::vector<Clip> list;for(auto item:o["clips"].toArray()){auto x=item.toObject();Clip c;if(!loadWav(x["path"].toString(),c)){msg("Áudio ausente ou inválido: "+x["path"].toString());return false;}c.track=x["track"].toInt();c.start=x["start"].toDouble();c.trim=x["trim"].toDouble();c.length=x["length"].toDouble();c.gain=x["gain"].toDouble();c.fadeIn=std::max(0.,x.value("fadeIn").toDouble());c.fadeOut=std::max(0.,x.value("fadeOut").toDouble());if(!readAutomation(c,x.value("automation"))){msg("Automação de volume inválida.");return false;}if(c.track<0||c.track>2||c.start<0||c.trim<0||c.length<=0||c.duration()<=0||c.start+c.duration()>LIMIT||c.gain< -60||c.gain>24){msg("Projeto inválido.");return false;}list.push_back(std::move(c));}stopAudition();player.stop();clips=std::move(list);clearUndo();takes=o.value("takes").toArray();refreshTakes();name->setText(o["name"].toString());text->setPlainText(o["text"].toString());{QSignalBlocker b(preset);preset->setCurrentIndex(std::clamp(o.value("presetIndex").toInt(0),0,preset->count()-1));}threshold->setValue(o["threshold"].toDouble(-20));ratio->setValue(o["ratio"].toDouble(3));body->setValue(o["body"].toDouble(3));air->setValue(o["air"].toDouble(2));makeup->setValue(o["makeup"].toDouble(3));enabled->setChecked(o["enabled"].toBool(true));duck->setChecked(o["duck"].toBool(true));master->setChecked(o["master"].toBool(true));hp->setValue(o.value("hp").toDouble(75));attackMs->setValue(o.value("attackMs").toDouble(8));releaseMs->setValue(o.value("releaseMs").toDouble(120));knee->setValue(o.value("knee").toDouble(6));deess->setValue(o.value("deess").toDouble(3));saturation->setValue(o.value("saturation").toDouble(8));ceiling->setValue(o.value("ceiling").toDouble(-1));duckDb->setValue(o.value("duckDb").toDouble(-10));limiter->setChecked(o.value("limiter").toBool(true));updateProcessorGraph();brief->setText(o.value("brief").toString());style->setCurrentText(o.value("style").toString("Promocional"));targetSeconds->setValue(o.value("targetSeconds").toInt(30));ttsVoice->setCurrentText(o.value("ttsVoice").toString("Kore"));profileId=o.value("profileId").toString();refreshVoiceCards();direction->setText(o.value("direction").toString("Locução comercial brasileira, empolgante, clara, com presença e energia natural."));projectStatus->setCurrentText(o.value("status").toString("Ideias"));if(projectStatus->findText(o.value("status").toString("Ideias"))<0)projectStatus->setCurrentIndex(0);projectPath=QFileInfo(path).absoluteFilePath();rememberProject(projectPath);timeline->pos=0;refresh();tabs->setCurrentIndex(0);msg("Projeto aberto.");return true;}
 public:
  static bool selfTestProducer(){
+  Clip speech;speech.track=0;speech.rate=10000;speech.channels=1;speech.length=3;speech.pcm.resize(30000);for(int i=0;i<30000;i++)speech.pcm[i]=(i<10000||i>=20000)?.2f:0.f;double removed=0;int cuts=0;auto pieces=compactVoice(speech,.5,.24,-48,removed,cuts);if(cuts!=1||pieces.size()!=2||std::abs(removed-.76)>.02||std::abs(projectEnd(pieces)-2.24)>.02)return false;
+  Clip music;music.track=1;music.rate=10000;music.channels=1;music.length=10;music.pcm.resize(100000);std::vector<Clip> arranged{speech,music};QString naturalError;if(!naturalBed(arranged,.8,naturalError)||std::abs(projectEnd(arranged)-3.8)>.001||std::abs(arranged.back().trim+arranged.back().duration()-10)>.001||arranged.back().fadeOut!=0)return false;
   Clip c;c.track=0;c.rate=10000;c.channels=1;c.length=2;c.pcm.resize(20000);for(int i=5000;i<15000;i++)c.pcm[i]=.2f;
   if(!trimVoiceEdges(c)||c.trim<.37||c.trim>.39||c.duration()<1.23||c.duration()>1.25)return false;
   Clip b;b.track=1;b.rate=10000;b.channels=1;b.length=.5;b.pcm.resize(5000);
@@ -1070,9 +1161,9 @@ public:
   QJsonArray bad{QJsonObject{{"op","ratio"},{"target","all"},{"value",0}}};
   return !prepareAIPlan(bad,next,fx,changes,error);
  }
- Studio(){setWindowTitle("Catarina Spot Studio AI | Nativo 0.12a");resize(1200,830);player.setAudioOutput(&out);out.setVolume(.8);
+ Studio(){setWindowTitle("Catarina Spot Studio AI | Nativo 0.13");resize(1200,830);player.setAudioOutput(&out);out.setVolume(.8);
  auto*root=new QWidget;setCentralWidget(root);auto*shell=new QVBoxLayout(root);shell->setContentsMargins(16,10,16,8);shell->setSpacing(8);
- auto*h=new QHBoxLayout;shell->addLayout(h);auto*brand=new QLabel("◉  CATARINA  /  SPOT STUDIO AI");brand->setStyleSheet("font-size:20px;font-weight:bold;color:#c8adff;");h->addWidget(brand);h->addStretch();auto*version=muted("ESTÚDIO DE PRODUÇÃO  •  R12a");h->addWidget(version);
+ auto*h=new QHBoxLayout;shell->addLayout(h);auto*brand=new QLabel("◉  CATARINA  /  SPOT STUDIO AI");brand->setStyleSheet("font-size:20px;font-weight:bold;color:#c8adff;");h->addWidget(brand);h->addStretch();auto*version=muted("ESTÚDIO DE PRODUÇÃO  •  R13");h->addWidget(version);
  auto*gear=smallButton(h,"⚙",[this]{apiDialog->show();apiDialog->raise();apiDialog->activateWindow();});gear->setToolTip("Configurações do estúdio");gear->setAccessibleName("Configurações do estúdio");gear->setFixedSize(36,32);gear->setStyleSheet("QPushButton{background:#252733;color:#aaa9b6;font-size:18px;padding:0;} QPushButton:hover{background:#353745;color:#fff;}");
  pages=new QStackedWidget;shell->addWidget(pages,1);makeHome();workPage=new QWidget;auto*l=new QVBoxLayout(workPage);l->setContentsMargins(18,8,18,8);l->setSpacing(12);pages->addWidget(workPage);
  auto*projectBar=new QHBoxLayout;l->addLayout(projectBar);smallButton(projectBar,"‹ Projetos",[this]{goHome();});name=new QLineEdit("Novo comercial");name->setMaximumWidth(440);projectBar->addWidget(name,1);projectStatus=new QComboBox;projectStatus->addItems(phases);projectBar->addWidget(projectStatus);projectBar->addStretch();smallButton(projectBar,"Salvar",[this]{save();});
@@ -1127,7 +1218,7 @@ public:
  auto*tools=new QHBoxLayout;ml->addLayout(tools);smallButton(tools,"+ Voz",[this]{importAudio(0);});smallButton(tools,"+ Trilha",[this]{importAudio(1);});smallButton(tools,"+ Efeito",[this]{importAudio(2);});undoButton=smallButton(tools,"↶ Desfazer",[this]{restoreEdit(false);});redoButton=smallButton(tools,"↷ Refazer",[this]{restoreEdit(true);});smallButton(tools,"✂ Dividir (T)",[this]{splitClip();});smallButton(tools,"Duplicar",[this]{duplicateClip();});smallButton(tools,"Excluir",[this]{deleteClip();});tools->addStretch();smallButton(tools,"✦ Assistente IA",[this]{assistantEdit();});updateUndo();
  auto*viewTools=new QHBoxLayout;ml->addLayout(viewTools);editTime=heading("00:00.000",17);viewTools->addWidget(editTime);viewTools->addStretch();auto*snapBox=new QCheckBox("Encaixe 0,05 s");snapBox->setChecked(true);viewTools->addWidget(snapBox);viewTools->addWidget(muted("Zoom"));zoomSlider=new QSlider(Qt::Horizontal);zoomSlider->setRange(1,8);zoomSlider->setValue(1);zoomSlider->setMaximumWidth(160);viewTools->addWidget(zoomSlider);
  timeline=new Timeline;timeline->clips=&clips;timelineScroll=new QScrollArea;timelineScroll->setWidgetResizable(true);timelineScroll->setWidget(timeline);timelineScroll->setMinimumHeight(350);timelineScroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAsNeeded);ml->addWidget(timelineScroll,5);
- auto*waveOptions=new QHBoxLayout;ml->addLayout(waveOptions);auto*waveMode=new QCheckBox("Onda com ganho e fades");waveMode->setChecked(true);waveOptions->addWidget(waveMode);auto*autoMode=new QCheckBox("Automação de volume");waveOptions->addWidget(autoMode);connect(autoMode,&QCheckBox::toggled,this,[this](bool v){timeline->automationMode=v;timeline->update();});waveOptions->addStretch();smallButton(waveOptions,"Comparar voz A/B",[this]{compareVoiceWave();});smallButton(waveOptions,"Atualizar onda final",[this]{renderOverview();});connect(waveMode,&QCheckBox::toggled,this,[this](bool v){timeline->adjustedWave=v;timeline->update();});
+ auto*waveOptions=new QHBoxLayout;ml->addLayout(waveOptions);auto*waveMode=new QCheckBox("Onda com ganho e fades");waveMode->setChecked(true);waveOptions->addWidget(waveMode);auto*autoMode=new QCheckBox("Automação de volume");waveOptions->addWidget(autoMode);connect(autoMode,&QCheckBox::toggled,this,[this](bool v){timeline->automationMode=v;timeline->update();});waveOptions->addStretch();smallButton(waveOptions,"Reduzir pausas",[this]{compactSelectedVoice();});smallButton(waveOptions,"Final musical",[this]{finishMusic();});smallButton(waveOptions,"Comparar voz A/B",[this]{compareVoiceWave();});smallButton(waveOptions,"Atualizar onda final",[this]{renderOverview();});connect(waveMode,&QCheckBox::toggled,this,[this](bool v){timeline->adjustedWave=v;timeline->update();});
  mixOverview=new MixOverview;ml->addWidget(mixOverview);mixOverview->seek=[this](double t){timeline->pos=t;updateCursor(t);timeline->update();if(player.playbackState()==QMediaPlayer::PlayingState)player.setPosition(qint64(t*1000));};
  ml->addWidget(muted("Onda do clipe: ganho e fades antes dos efeitos. Vermelho: pico visual acima de 0 dBFS. Onda final: mixagem renderizada com processamento."));
 
