@@ -20,6 +20,21 @@ jobs:
           arch: win64_msvc2022_64
           modules: qtmultimedia
           cache: true
+      - name: Prepare application icon
+        shell: pwsh
+        run: |
+          $png = [Convert]::FromBase64String('iVBORw0KGgoAAAANSUhEUgAAADAAAAAwCAMAAABg3Am1AAAAwFBMVEUiFGJYGpwPBDIjJpMeVKNmXp2bJeYQYNGon9UhoOrr5PdqH9lHDXCRZKxV4fWdkbNZo9+iXN8H9P4p1frTqeEGnv9iDNfRKPdOS2/uZf5ZY+Ve9/2IKK+Y6POmEP+cI+vpW/og3f5YXf9Xka6XXf799vueX//4bv0qN8wBff8vpfwj9v1uA/9k2P7/pv8vjrOXHf8AAP98of89TH5y/Pv/AP/5rvk/eP9VAKp4Ef9/f/+AgP/GMPraQf8AAAAWCEyRRYnKAAAAQHRSTlP8/Pz8/P38+/36/f38/f39/f0M9voatvz9WP0J/fgNqO6am/2cC1sX/RueZwhVBP1lAVr7tAFcnANmAlunhQD8zHKi6AAAA+xJREFUeNqVlgl74jgMhhUfxEnIHdqUq7AsCzPttNPOsXf8///VfrJDSHievdQCTfneyJJlKdT9TyP/8W377Z91i2oCnPh1ehjZT85+f39//wRbQV6NgJful4fd/f39bDYrS7ytg96kCp1F0b7qquoCvHSn3Q5qKOYEs2PjfxDAaP/2Vnngpfve8N3XwXzugDHk9VIqFe0XHAh1x+7YYD24/yC3AkIhBoL1Kqz33QrA8XTV94CgtCxTrR1yBcL6Ewg6dd+9fnAgdFPqgEgXJCZAVK+qirqXS7y93up4neL+ZFUxXVMYPXUL6h6meqI4TfM813OyxUEMYStGPnbw8KdL+6AXaROkxuRwQWpzyZNPlIoqZOmPcbwATAogdwBlJEapldIBj9f864Ml0QDIe6BokeBC0cVLuGBg0ItDZsUtIChT9uJ+ANxVS38H0A3QX2UHlQkA6zFAr1SrUveBjIED7qQiUgDmA2DmVFMkS6TRXgG/oAzBqUhFDGg2iT00LUUAkMcZlQx8AHDH6cl6gKRAFWEfjF8SCUWhA+YlrUktHPClUAW+AxDCcbxrYjajA7XRguySEvYww0v1HjywVDKcx3mT8kZzMZHc5I2xZwYSAjIAJJeEH2xlG7dpSogRJwgZDckYkhdAXgB8QwwEAAzOAgMG1WplIbS20koZJJbzFPoY+Ga4TgDMPVA2jUnJA4wH7syOAEZEEsBp3OqSoAdhGFhqVNMaB+wWAMJ3oVgj4ShX5+GshdFcr4EjbgAQ2KvYsCfEwIIltTF7YCCxNAHIklJoF7qZ21ng+gySI+KYOCNobsEUQIDRK9IlOI+UII/IMQ5TzDvH+oQmAA58jaoXnmiF2wn8GaecP77/qLydB6fnVIEoTZznKbUaBYVL6BNO6wRQdUS9HtamJjYSBQsnAS+PLNmJB4oiBpigvGUGABcAy6XZ4Px8wRuAygMKAB9c3ChHnQLJeYMTmLSHzaYQ4rBRI0ACqN3JdUCcky55UCQc+abI0G2KjGvUtZk7iRiius6yYqml8Weh3JWcGiwuy8QrAEDU96VfuUxAZLAicUAazEont0Jl9WuEvpFF3Jbq7gN1z4lvudw8pcSSTCATL0e11BmWy0DIje8JvfW5uwuGRsWtm8PlkeLKS2UKySoifEoMiIqBt21CV0NBjKecUvwulXT6Jx4o3XP3ORnU8nbG9YUpWf/1ZcVBd1tP4Bz6USvpxrhvQ785Vr/5sQtiFlz0t4xr82eMq68rnol+sG+77eOM99VN9sTtsLfz2c/1Gut3+v7RYYvfz4+PP/b2Q28/f4TtYU8Y0Mfj+OHkeftvTzGr6dPMf7e/ACKhwnSlokhjAAAAAElFTkSuQmCC')
+          $stream = [IO.MemoryStream]::new()
+          $w = [IO.BinaryWriter]::new($stream)
+          $w.Write([uint16]0); $w.Write([uint16]1); $w.Write([uint16]1)
+          $w.Write([byte]48); $w.Write([byte]48); $w.Write([byte]0); $w.Write([byte]0)
+          $w.Write([uint16]1); $w.Write([uint16]32)
+          $w.Write([uint32]$png.Length); $w.Write([uint32]22)
+          $w.Write([byte[]]$png); $w.Flush()
+          [IO.File]::WriteAllBytes((Join-Path $PWD 'spotstudio.ico'), $stream.ToArray())
+          $w.Dispose()
+          '1 ICON "spotstudio.ico"' | Set-Content -Encoding ascii app-icon.rc
+          Add-Content CMakeLists.txt 'target_sources(CatarinaSpotStudio PRIVATE app-icon.rc)'
       - name: Configure
         run: cmake -S . -B build -G "Visual Studio 17 2022" -A x64
       - name: Build
@@ -29,6 +44,7 @@ jobs:
         run: |
           New-Item -ItemType Directory -Force dist | Out-Null
           Copy-Item build/Release/CatarinaSpotStudio.exe dist/
+          Copy-Item spotstudio.ico dist/
           windeployqt --release --compiler-runtime dist/CatarinaSpotStudio.exe
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $p = Start-Process -FilePath (Resolve-Path dist/CatarinaSpotStudio.exe) -ArgumentList '--self-test' -Wait -PassThru
@@ -38,4 +54,55 @@ jobs:
         with:
           name: Catarina-Spot-Studio-AI-Nativo-Windows-x64
           path: dist/
+          if-no-files-found: error
+
+      - name: Build Windows installer
+        shell: pwsh
+        run: |
+          $iscc = Join-Path ([Environment]::GetEnvironmentVariable('ProgramFiles(x86)')) 'Inno Setup 6\ISCC.exe'
+          if (!(Test-Path $iscc)) {
+            choco install innosetup -y --no-progress
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          if (!(Test-Path $iscc)) { throw 'Inno Setup compiler unavailable' }
+          @'
+          [Setup]
+          AppId={{E72E8594-8B9D-40D4-A136-6E62D890A809}
+          AppName=Catarina Spot Studio
+          AppVersion=0.13
+          AppPublisher=Catarina
+          DefaultDirName={localappdata}\Programs\Catarina Spot Studio
+          DefaultGroupName=Catarina Spot Studio
+          DisableProgramGroupPage=yes
+          PrivilegesRequired=lowest
+          ArchitecturesAllowed=x64compatible
+          ArchitecturesInstallIn64BitMode=x64compatible
+          OutputDir=setup
+          OutputBaseFilename=Catarina-Spot-Studio-R13-Setup-x64
+          SetupIconFile=spotstudio.ico
+          UninstallDisplayIcon={app}\CatarinaSpotStudio.exe
+          Compression=lzma2
+          SolidCompression=yes
+          WizardStyle=modern
+          CloseApplications=yes
+          RestartApplications=no
+          [Languages]
+          Name: "brazilianportuguese"; MessagesFile: "compiler:Languages\BrazilianPortuguese.isl"
+          [Tasks]
+          Name: "desktopicon"; Description: "Criar atalho na área de trabalho"; GroupDescription: "Atalhos adicionais:"
+          [Files]
+          Source: "dist\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+          [Icons]
+          Name: "{autoprograms}\Catarina Spot Studio"; Filename: "{app}\CatarinaSpotStudio.exe"; WorkingDir: "{app}"
+          Name: "{autodesktop}\Catarina Spot Studio"; Filename: "{app}\CatarinaSpotStudio.exe"; WorkingDir: "{app}"; Tasks: desktopicon
+          [Run]
+          Filename: "{app}\CatarinaSpotStudio.exe"; Description: "Abrir Catarina Spot Studio"; Flags: nowait postinstall skipifsilent
+          '@ | Set-Content -Encoding utf8 installer.iss
+          & $iscc installer.iss
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Publish installer
+        uses: actions/upload-artifact@v4
+        with:
+          name: Catarina-Spot-Studio-R13-Instalador-Windows-x64
+          path: setup/*.exe
           if-no-files-found: error
