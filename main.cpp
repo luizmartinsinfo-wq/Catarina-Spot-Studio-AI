@@ -6,6 +6,7 @@
 #include <QSettings>
 #include <QUuid>
 #include <QCryptographicHash>
+#include <QProcess>
 #include <QMediaPlayer>
 #include <QTemporaryDir>
 #include <QDataStream>
@@ -73,6 +74,59 @@ struct Biquad {
   return {b0/a0,b1/a0,b2/a0,a1/a0,a2/a0,0,0};
  }
 };
+struct LoudnessResult {double lufs=-120,peak=-120,rms=-120;bool valid=false;};
+static LoudnessResult measureLoudness(const std::vector<float>& audio){
+ LoudnessResult result;int frames=int(audio.size()/2);if(frames<1)return result;
+ // K weighting coefficients for 48 kHz stereo; 400 ms blocks, 100 ms hop.
+ Biquad shelf[2],high[2];for(int k=0;k<2;k++){
+  shelf[k]={1.53512485958697,-2.69169618940638,1.19839281085285,-1.69065929318241,.73248077421585,0,0};
+  high[k]={1,-2,1,-1.99004745483398,.99007225036621,0,0};
+ }
+ const int window=RATE*4/10,hop=RATE/10;std::vector<double> ring(window,0),blocks;double sum=0,energy=0,peak=0;
+ for(int i=0;i<frames;i++){double power=0;for(int k=0;k<2;k++){float x=audio[size_t(i)*2+k];peak=std::max(peak,double(std::abs(x)));energy+=double(x)*x;double y=high[k].tick(shelf[k].tick(x));power+=y*y;}
+  sum+=power-ring[i%window];ring[i%window]=power;
+  if(i+1>=window&&(i+1-window)%hop==0)blocks.push_back(std::max(0.,sum/window));
+ }
+ result.peak=dbLevel(peak);result.rms=dbLevel(std::sqrt(energy/(frames*2.)));
+ if(blocks.empty())return result;
+ auto level=[](double p){return -.691+10*std::log10(std::max(p,1e-15));};
+ double total=0;int n=0;for(double p:blocks)if(level(p)>=-70){total+=p;n++;}
+ if(!n)return result;double gate=std::max(-70.,level(total/n)-10);total=0;n=0;
+ for(double p:blocks)if(level(p)>=gate){total+=p;n++;}
+ if(n){result.lufs=level(total/n);result.valid=true;}return result;
+}
+static LoudnessResult masterTo(std::vector<float>& audio,double target,double ceiling,bool normalize){
+ auto initial=measureLoudness(audio);if(audio.empty())return initial;
+ // Constant gain, limited by the sample peak ceiling; no hidden clipping or dynamics changes.
+ double gainDb=normalize&&initial.valid?std::clamp(target-initial.lufs,-24.,24.):0.;
+ gainDb=std::min(gainDb,ceiling-initial.peak);
+ float gain=amp(gainDb);for(float&x:audio)x*=gain;
+ return measureLoudness(audio);
+}
+static QString ffmpegPath(){
+ QSettings cfg("Catarina","SpotStudioAI");QString manual=cfg.value("ffmpegPath").toString();if(QFileInfo(manual).isFile())return manual;
+ QString local=QCoreApplication::applicationDirPath()+"/ffmpeg.exe";if(QFileInfo(local).isFile())return local;
+ return QStandardPaths::findExecutable("ffmpeg");
+}
+static bool runFFmpeg(const QString& exe,const QStringList& args,QString& error){
+ if(exe.isEmpty()){error="FFmpeg não encontrado. Instale-o ou selecione ffmpeg.exe nas configurações de exportação.";return false;}
+ QProcess p;p.setProgram(exe);p.setArguments(args);p.setProcessChannelMode(QProcess::MergedChannels);p.start();
+ if(!p.waitForStarted(5000)){error=p.errorString();return false;}
+ if(!p.waitForFinished(120000)){p.kill();p.waitForFinished(3000);error="Tempo limite do codificador excedido.";return false;}
+ if(p.exitStatus()!=QProcess::NormalExit||p.exitCode()!=0){error=QString::fromLocal8Bit(p.readAll()).right(1200);return false;}return true;
+}
+static bool copyAtomic(const QString& src,const QString& dst){
+ QFile input(src);if(!input.open(QIODevice::ReadOnly))return false;QSaveFile output(dst);if(!output.open(QIODevice::WriteOnly))return false;
+ while(!input.atEnd()){QByteArray b=input.read(1024*1024);if(b.isEmpty()&&!input.atEnd())return false;if(output.write(b)!=b.size())return false;}
+ return input.error()==QFile::NoError&&output.commit();
+}
+static bool writeMp3(const QString& dst,const std::vector<float>& samples,int bitrate,QString& error){
+ QTemporaryDir folder;if(!folder.isValid()){error="Pasta temporária indisponível.";return false;}
+ QString wav=folder.filePath("source.wav"),mp3=folder.filePath("encoded.mp3");
+ if(!writeWav(wav,samples)){error="Não foi possível preparar o WAV temporário.";return false;}
+ if(!runFFmpeg(ffmpegPath(),{"-nostdin","-hide_banner","-loglevel","error","-y","-i",wav,"-map","0:a:0","-c:a","libmp3lame","-b:a",QString::number(bitrate)+"k","-ar","48000",mp3},error))return false;
+ if(QFileInfo(mp3).size()<128||!copyAtomic(mp3,dst)){error="Não foi possível salvar o MP3.";return false;}return true;
+}
 static double compressorReduction(double level,const Fx& fx){
  const double x=level-fx.threshold,k=fx.knee,slope=1-1/fx.ratio;
  if(k<=0)return slope*std::max(0.,x);
@@ -330,6 +384,54 @@ class Studio:public QMainWindow{
    QMessageBox confirm(this);confirm.setWindowTitle("Revisar alterações da IA");confirm.setTextFormat(Qt::PlainText);confirm.setText(summary+"\n\n"+changes.join("\n")+"\n\nAplicar estas alterações?");confirm.setStandardButtons(QMessageBox::Yes|QMessageBox::No);if(confirm.exec()!=QMessageBox::Yes)return;
    rememberEdit();clips=std::move(next);applyFx(fx);refresh();saveCurrent();play();
   });
+ }
+ bool loadImportedAudio(QString path,Clip& c,QString& error){
+  if(loadWav(path,c))return true;
+  QString dir=QStandardPaths::writableLocation(QStandardPaths::AppLocalDataLocation)+"/AudioImportado";
+  QString id=QUuid::createUuid().toString(QUuid::WithoutBraces);
+  dir+="/"+id;if(!QDir().mkpath(dir)){error="Não foi possível criar a pasta de conversão.";return false;}
+  QString wav=dir+"/"+QFileInfo(path).completeBaseName()+".wav";
+  if(!runFFmpeg(ffmpegPath(),{"-nostdin","-hide_banner","-loglevel","error","-y","-i",path,"-map","0:a:0","-vn","-t","181","-ac","2","-ar","48000","-c:a","pcm_s16le",wav},error)||!loadWav(wav,c)){
+   QFile::remove(wav);QDir().rmdir(dir);if(error.isEmpty())error="Áudio inválido ou duração acima de 180 segundos.";return false;}
+  return true;
+ }
+ void chooseEncoder(QWidget* parent,QLabel* info){
+  QString path=QFileDialog::getOpenFileName(parent,"Localizar FFmpeg",{},"Executável (ffmpeg.exe)");if(path.isEmpty())return;
+  QSettings cfg("Catarina","SpotStudioAI");cfg.setValue("ffmpegPath",path);info->setText("Codificador: "+ffmpegPath());
+ }
+ void exportMaster(bool voice){
+  if(projectEnd(clips,voice)<=0){msg("Não há áudio.");return;}
+  QDialog dialog(this);dialog.setWindowTitle("Masterização e exportação");dialog.resize(660,530);auto*l=new QVBoxLayout(&dialog);l->setContentsMargins(22,20,22,20);l->setSpacing(12);l->addWidget(heading("MASTER & EXPORT",22));l->addWidget(muted("Escolha o destino, a intensidade sonora e o formato de entrega. As configurações afetam somente o arquivo exportado."));
+  QSettings cfg("Catarina","SpotStudioAI");auto*form=new QFormLayout;l->addLayout(form);
+  auto*profile=new QComboBox;profile->addItems({"Rádio FM • equilibrado","Carro de som • presença","Redes sociais • digital","Personalizado","Sem ajuste de loudness"});profile->setCurrentIndex(std::clamp(cfg.value("masterProfile",0).toInt(),0,4));form->addRow("Finalização",profile);
+  auto*target=new QDoubleSpinBox;target->setRange(-30,-8);target->setSuffix(" LUFS");target->setValue(cfg.value("masterTarget",-16).toDouble());form->addRow("Meta integrada",target);
+  auto*cap=new QDoubleSpinBox;cap->setRange(-12,-.1);cap->setDecimals(1);cap->setSuffix(" dBFS");cap->setValue(cfg.value("masterCeiling",-1.5).toDouble());form->addRow("Teto de pico de amostra",cap);
+  auto*format=new QComboBox;format->addItems({"WAV PCM 16-bit • 48 kHz","MP3 • 320 kbps","MP3 • 256 kbps","MP3 • 192 kbps","MP3 • 128 kbps"});format->setCurrentIndex(std::clamp(cfg.value("exportFormat",0).toInt(),0,4));form->addRow("Formato",format);
+  auto*scope=new QComboBox;scope->addItems({"Comercial completo","Somente voz processada","Pistas separadas (WAV)"});scope->setCurrentIndex(voice?1:0);form->addRow("Exportar",scope);
+  auto*encoder=muted(ffmpegPath().isEmpty()?"FFmpeg não localizado • WAV funciona sem ele.":"Codificador: "+ffmpegPath());auto*encRow=new QHBoxLayout;l->addLayout(encRow);encRow->addWidget(encoder,1);smallButton(encRow,"Localizar FFmpeg",[this,&dialog,encoder]{chooseEncoder(&dialog,encoder);});
+  auto applyProfile=[=](int i){if(i<3){const double t[]={-16,-14,-16};const double c[]={-1.5,-1.5,-1.5};target->setValue(t[i]);cap->setValue(c[i]);}target->setEnabled(i==3);cap->setEnabled(i==3||i==4);};
+  connect(profile,&QComboBox::currentIndexChanged,&dialog,applyProfile);applyProfile(profile->currentIndex());
+  connect(scope,&QComboBox::currentIndexChanged,&dialog,[format](int i){format->setEnabled(i!=2);});
+  auto*report=muted("Análise: pressione Medir para conferir a meta e o resultado estimado.");l->addWidget(report);
+  l->addWidget(muted("LUFS integrado com ponderação K e gate de 400 ms. Pico de amostra, não true peak. Se o teto impedir a meta, o áudio ficará abaixo dela. As metas são presets internos, não normas obrigatórias de transmissão."));
+  auto*row=new QHBoxLayout;l->addLayout(row);smallButton(row,"Medir",[this,report,profile,target,cap,scope]{if(scope->currentIndex()==2){report->setText("Pistas separadas são exportadas sem normalização individual para preservar seus níveis relativos.");return;}Fx fx=settings();fx.master=false;auto audio=mix(clips,fx,scope->currentIndex()==1);auto before=measureLoudness(audio),after=masterTo(audio,target->value(),cap->value(),profile->currentIndex()!=4);report->setText(QString("Entrada: %1 LUFS | Saída: %2 LUFS | Pico: %3 dBFS").arg(before.valid?QString::number(before.lufs,'f',1):"—").arg(after.valid?QString::number(after.lufs,'f',1):"—").arg(after.peak,0,'f',1));});row->addStretch();smallButton(row,"Cancelar",[&]{dialog.reject();});smallButton(row,"Exportar",[&]{dialog.accept();});
+  if(dialog.exec()!=QDialog::Accepted)return;
+  cfg.setValue("masterProfile",profile->currentIndex());cfg.setValue("masterTarget",target->value());cfg.setValue("masterCeiling",cap->value());cfg.setValue("exportFormat",format->currentIndex());
+  int kind=scope->currentIndex();if(kind==2){
+   QString folder=QFileDialog::getExistingDirectory(this,"Exportar pistas WAV");if(folder.isEmpty())return;double end=projectEnd(clips);QStringList saved;
+   for(int k=0;k<3;k++){std::vector<Clip> track;for(auto&c:clips)if(c.track==k)track.push_back(c);if(track.empty())continue;Fx fx=settings();fx.master=false;fx.limiter=false;fx.duck=false;if(k!=0)fx.active=false;auto audio=mix(track,fx);audio.resize(size_t(std::ceil(end*RATE))*2,0);
+    QString dest=QDir(folder).filePath(QStringList{"01_Voz","02_Trilha","03_Efeitos"}[k]+"_"+QUuid::createUuid().toString(QUuid::WithoutBraces).left(8)+".wav");
+    auto peak=measureLoudness(audio);if(peak.peak>0){msg("A pista excede 0 dBFS. Reduza o ganho antes de exportar.");return;}if(!writeWav(dest,audio)){msg("Falha ao exportar "+dest);return;}saved<<dest;
+   }QMessageBox::information(this,"Pistas exportadas",saved.join("\n"));return;
+  }
+  bool mp3=format->currentIndex()>0;if(mp3&&ffmpegPath().isEmpty()){apiError("Localize o FFmpeg em Master & Export antes de exportar MP3.");return;}
+  QString suffix=mp3?".mp3":".wav";QString path=QFileDialog::getSaveFileName(this,"Salvar áudio",name->text()+suffix,mp3?"MP3 (*.mp3)":"WAV (*.wav)");if(path.isEmpty())return;if(!path.endsWith(suffix,Qt::CaseInsensitive))path+=suffix;
+  Fx fx=settings();fx.master=false;auto audio=mix(clips,fx,kind==1);if(audio.empty()){msg("Não há áudio na seleção.");return;}
+  auto result=masterTo(audio,target->value(),cap->value(),profile->currentIndex()!=4);
+  QString error;const int bitrates[]={0,320,256,192,128};bool ok=mp3?writeMp3(path,audio,bitrates[format->currentIndex()],error):writeWav(path,audio);
+  if(!ok){apiError(error.isEmpty()?"Não foi possível exportar o arquivo.":error);return;}
+  if(kind==0){projectStatus->setCurrentText("Exportados");saveCurrent();}
+  QMessageBox::information(this,"Exportação concluída",path+"\n\nLoudness: "+(result.valid?QString::number(result.lufs,'f',1)+" LUFS":"não mensurável")+"\nPico de amostra: "+QString::number(result.peak,'f',1)+" dBFS"+(mp3?"\nMedição antes da codificação MP3.":""));
  }
  void reportRender(const RenderStats& st,QString label){
   QString summary=QString("%1 | Pico %2 dBFS | RMS %3 dBFS | GR máx. %4 dB | De-Esser %5 dB | Limiter %6 dB").arg(label).arg(st.peakDb,0,'f',1).arg(st.rmsDb,0,'f',1).arg(st.maxGR,0,'f',1).arg(st.maxDeess,0,'f',1).arg(st.maxLimiter,0,'f',1);
@@ -660,7 +762,7 @@ class Studio:public QMainWindow{
  Fx settings(){return {threshold->value(),ratio->value(),body->value(),air->value(),makeup->value(),enabled->isChecked(),duck->isChecked(),master->isChecked(),hp->value(),attackMs->value(),releaseMs->value(),knee->value(),deess->value(),saturation->value(),ceiling->value(),duckDb->value(),limiter->isChecked()};}
  void msg(QString s){statusBar()->showMessage(s,10000);}
  void refresh(){updating=true;table->setRowCount(int(clips.size()));for(int i=0;i<int(clips.size());i++){auto&c=clips[size_t(i)];QStringList vals={QStringList{"Voz","Trilha","Efeitos"}[c.track],QFileInfo(c.path).completeBaseName(),QString::number(c.start,'f',3),QString::number(c.trim,'f',3),QString::number(c.length,'f',3),QString::number(c.gain,'f',1),QString::number(c.fadeIn,'f',3),QString::number(c.fadeOut,'f',3)};for(int k=0;k<8;k++){auto*item=new QTableWidgetItem(vals[k]);if(k<2)item->setFlags(item->flags()&~Qt::ItemIsEditable);table->setItem(i,k,item);}}updating=false;timeline->selected=selectedClip();timeline->update();}
- void importAudio(int track){bool recorded=false;for(auto&path:QFileDialog::getOpenFileNames(this,"Importar WAV",{},"WAV PCM (*.wav)")){Clip c;if(!loadWav(path,c)){msg("Formato inválido: WAV PCM 16-bit, até 180 s.");continue;}c.track=track;c.gain=track==0?0:track==1?-14:-8;if(track==0)for(auto&a:clips)if(a.track==0)c.start=std::max(c.start,a.start+a.duration());if(c.start+c.duration()>LIMIT){msg("Limite de 180 segundos.");continue;}if(!recorded){rememberEdit();recorded=true;}clips.push_back(std::move(c));}refresh();}
+ void importAudio(int track){bool recorded=false;for(auto&path:QFileDialog::getOpenFileNames(this,"Importar áudio",{},"Áudio (*.wav *.mp3 *.flac *.ogg *.m4a *.aac);;Todos os arquivos (*)")){Clip c;QString error;if(!loadImportedAudio(path,c,error)){QMessageBox::warning(this,"Importação",error);continue;}c.track=track;c.gain=track==0?0:track==1?-14:-8;if(track==0)for(auto&a:clips)if(a.track==0)c.start=std::max(c.start,a.start+a.duration());if(c.start+c.duration()>LIMIT){msg("Limite de 180 segundos.");continue;}if(!recorded){rememberEdit();recorded=true;}clips.push_back(std::move(c));}refresh();}
  void play(bool voiceOnly=false,bool dry=false,bool fromCursor=false){
   stopAudition();player.stop();player.setSource(QUrl());pendingSeek=fromCursor?qint64(timeline->pos*1000):-1;Fx fx=settings();if(dry){fx.active=false;fx.duck=false;fx.master=false;fx.limiter=false;}else if(voiceOnly){fx.master=false;}
   RenderStats st;auto audio=mix(clips,fx,voiceOnly,&st);if(audio.empty()){msg("Importe áudio primeiro.");return;}
@@ -691,9 +793,9 @@ public:
   QJsonArray bad{QJsonObject{{"op","ratio"},{"target","all"},{"value",0}}};
   return !prepareAIPlan(bad,next,fx,changes,error);
  }
- Studio(){setWindowTitle("Catarina Spot Studio AI | Nativo 0.8");resize(1200,830);player.setAudioOutput(&out);out.setVolume(.8);
+ Studio(){setWindowTitle("Catarina Spot Studio AI | Nativo 0.9");resize(1200,830);player.setAudioOutput(&out);out.setVolume(.8);
  auto*root=new QWidget;setCentralWidget(root);auto*shell=new QVBoxLayout(root);shell->setContentsMargins(16,10,16,8);shell->setSpacing(8);
- auto*h=new QHBoxLayout;shell->addLayout(h);auto*brand=new QLabel("◉  CATARINA  /  SPOT STUDIO AI");brand->setStyleSheet("font-size:20px;font-weight:bold;color:#c8adff;");h->addWidget(brand);h->addStretch();auto*version=muted("ESTÚDIO DE PRODUÇÃO  •  R08");h->addWidget(version);
+ auto*h=new QHBoxLayout;shell->addLayout(h);auto*brand=new QLabel("◉  CATARINA  /  SPOT STUDIO AI");brand->setStyleSheet("font-size:20px;font-weight:bold;color:#c8adff;");h->addWidget(brand);h->addStretch();auto*version=muted("ESTÚDIO DE PRODUÇÃO  •  R09");h->addWidget(version);
  auto*gear=smallButton(h,"⚙",[this]{apiDialog->show();apiDialog->raise();apiDialog->activateWindow();});gear->setToolTip("Configurações do estúdio");gear->setAccessibleName("Configurações do estúdio");gear->setFixedSize(36,32);gear->setStyleSheet("QPushButton{background:#252733;color:#aaa9b6;font-size:18px;padding:0;} QPushButton:hover{background:#353745;color:#fff;}");
  pages=new QStackedWidget;shell->addWidget(pages,1);makeHome();workPage=new QWidget;auto*l=new QVBoxLayout(workPage);l->setContentsMargins(18,8,18,8);l->setSpacing(12);pages->addWidget(workPage);
  auto*projectBar=new QHBoxLayout;l->addLayout(projectBar);smallButton(projectBar,"‹ Projetos",[this]{goHome();});name=new QLineEdit("Novo comercial");name->setMaximumWidth(440);projectBar->addWidget(name,1);projectStatus=new QComboBox;projectStatus->addItems(phases);projectBar->addWidget(projectStatus);projectBar->addStretch();smallButton(projectBar,"Salvar",[this]{save();});
@@ -732,7 +834,7 @@ public:
  connect(voiceSearch,&QLineEdit::textChanged,this,[this]{refreshVoiceCards();});connect(voiceFilter,&QComboBox::currentIndexChanged,this,[this](int){refreshVoiceCards();});connect(ttsVoice,&QComboBox::currentTextChanged,this,[this](const QString&){profileId.clear();refreshVoiceCards();});
  readVoicePreferences();refreshVoiceCards();refreshTakes();
  auto*t=new QWidget;auto*tl=new QVBoxLayout(t);tl->setContentsMargins(22,10,22,8);tl->setSpacing(14);tl->addWidget(heading("Trilha e efeitos"));tl->addWidget(muted("Adicione arquivos locais e prepare a ambientação sonora do comercial."));
- QVBoxLayout* library;tl->addWidget(panel(library));library->addWidget(heading("Biblioteca local",16));library->addWidget(muted("Importe uma trilha WAV PCM ou efeitos sonoros. Os áudios permanecem disponíveis para edição offline."));
+ QVBoxLayout* library;tl->addWidget(panel(library));library->addWidget(heading("Biblioteca local",16));library->addWidget(muted("Importe uma trilha WAV ou efeitos sonoros. MP3 e outros formatos utilizam FFmpeg local. Os áudios permanecem disponíveis para edição offline."));
  auto*libActions=new QHBoxLayout;library->addLayout(libActions);smallButton(libActions,"+ Importar trilha",[this]{importAudio(1);});smallButton(libActions,"+ Importar efeitos",[this]{importAudio(2);});libActions->addStretch();
  QVBoxLayout* mixBox;tl->addWidget(panel(mixBox));mixBox->addWidget(heading("Mixagem automática",16));mixBox->addWidget(muted("Ajuste os ganhos de voz, trilha e efeitos no editor. O Auto Mix aplica processamento de voz, ducking e normalização."));
  auto*mixActions=new QHBoxLayout;mixBox->addLayout(mixActions);smallButton(mixActions,"Auto Mix & Master",[this]{enabled->setChecked(true);duck->setChecked(true);master->setChecked(true);play();});smallButton(mixActions,"Parar prévia",[this]{player.stop();});mixActions->addStretch();
@@ -755,7 +857,7 @@ public:
  ml->addWidget(muted("Arraste o centro do clipe para mover; arraste as bordas para recortar. Clique na régua para posicionar o cursor. Fades e ganho na tabela."));
  makeProcessor();
  QVBoxLayout* procSummaryLayout;auto*procSummaryPanel=panel(procSummaryLayout);auto*procHeader=new QHBoxLayout;procSummaryLayout->addLayout(procHeader);procHeader->addWidget(heading("Voice Processor Pro",16));procHeader->addStretch();smallButton(procHeader,"Abrir processador",[this]{processorDialog->show();processorDialog->raise();processorDialog->activateWindow();});processorSummary=muted("");procSummaryLayout->addWidget(processorSummary);ml->addWidget(procSummaryPanel);updateProcessorGraph();
- auto*bar=new QHBoxLayout;ml->addLayout(bar);btn(bar,"▶ Do início",[this]{play();});btn(bar,"▶ Do cursor",[this]{play(false,false,true);});btn(bar,"Parar",[this]{player.stop();});btn(bar,"Auto Mix & Master",[this]{autoProducer();});btn(bar,"Exportar voz WAV",[this]{exportAudio(true);});btn(bar,"Exportar comercial",[this]{exportAudio(false);});tabs->addTab(m,"04  Resultado / Editor");apiPage();
+ auto*bar=new QHBoxLayout;ml->addLayout(bar);btn(bar,"▶ Do início",[this]{play();});btn(bar,"▶ Do cursor",[this]{play(false,false,true);});btn(bar,"Parar",[this]{player.stop();});btn(bar,"Auto Mix & Master",[this]{autoProducer();});btn(bar,"Exportar voz",[this]{exportMaster(true);});btn(bar,"Master & Export",[this]{exportMaster(false);});tabs->addTab(m,"04  Resultado / Editor");apiPage();
  auto*autosave=new QTimer(this);autosave->setInterval(30000);connect(autosave,&QTimer::timeout,this,[this]{if(projectActive&&!busy)saveCurrent();});autosave->start();
  connect(&player,&QMediaPlayer::positionChanged,this,[this](qint64 ms){if(pendingSeek<0){timeline->pos=ms/1000.;updateCursor(timeline->pos);timeline->update();}});connect(&player,&QMediaPlayer::mediaStatusChanged,this,[this](QMediaPlayer::MediaStatus status){if(pendingSeek>=0&&(status==QMediaPlayer::LoadedMedia||status==QMediaPlayer::BufferedMedia)){qint64 target=pendingSeek;pendingSeek=-1;player.setPosition(std::min(target,player.duration()));}});
  connect(preset,&QComboBox::currentIndexChanged,this,[this](int i){setProcessorPreset(i);});updateSteps(0);pages->setCurrentWidget(homePage);populateBoard();msg("Pronto • projetos e edição offline");
@@ -764,6 +866,7 @@ public:
 int main(int argc,char**argv){
  QApplication app(argc,argv);
  if(app.arguments().contains("--self-test")){if(!Studio::selfTestProducer())return 7;
+  std::vector<float> tone(size_t(RATE)*2*2);for(int i=0;i<RATE*2;i++){float v=.1f*std::sin(i*6.283185307179586*1000/RATE);tone[size_t(i)*2]=tone[size_t(i)*2+1]=v;}auto loud=measureLoudness(tone);if(!loud.valid||std::abs(loud.lufs+20)>0.3)return 8;auto mastered=masterTo(tone,-16,-1.5,true);if(!mastered.valid||std::abs(mastered.lufs+16)>.05||mastered.peak>-1.49)return 9;
   QTemporaryDir tmp;Clip c;c.rate=RATE;c.channels=1;c.length=1;c.pcm.resize(RATE);for(int i=0;i<RATE;i++)c.pcm[size_t(i)]=.6f*std::sin(i*6.2831853*440/RATE);
   std::vector<Clip> clips{c};Fx dry;dry.active=dry.duck=dry.master=dry.limiter=false;RenderStats raw,processed,limited;
   auto original=mix(clips,dry,true,&raw);if(original.size()!=size_t(RATE)*2||std::abs(original[200]-c.pcm[100])>1e-5||raw.maxGR!=0)return 2;
@@ -774,5 +877,6 @@ int main(int argc,char**argv){
   Clip faded=c;faded.fadeIn=.1;faded.fadeOut=.1;auto fades=mix(std::vector<Clip>{faded},dry,true);if(fades.size()!=original.size()||std::abs(fades[200])>=std::abs(original[200])*.2||std::abs(fades.back())>1e-6)return 6;
   Clip decoded;QString path=tmp.filePath("test.wav");return writeWav(path,samples)&&loadWav(path,decoded)&&decoded.pcm.size()==samples.size()&&clips[0].pcm==c.pcm?0:5;
  }
+ if(app.arguments().contains("--self-test-mp3")){QTemporaryDir folder;std::vector<float> tone(size_t(RATE)*2);for(int i=0;i<RATE;i++){float v=.15f*std::sin(i*6.283185307179586*440/RATE);tone[size_t(i)*2]=tone[size_t(i)*2+1]=v;}QString error,path=folder.filePath("test.mp3");return writeMp3(path,tone,320,error)&&QFileInfo(path).size()>1024?0:10;}
  app.setStyle("Fusion");app.setStyleSheet("QWidget{background:#191b23;color:#e8e8ef;font-size:13px;} QLineEdit,QPlainTextEdit,QComboBox,QDoubleSpinBox,QTableWidget{background:#242733;border:1px solid #393b48;border-radius:5px;padding:5px;} QPushButton{background:#6b4de1;color:white;border:0;border-radius:5px;padding:8px 14px;} QPushButton:hover{background:#8567f1;} QTabWidget::tab-bar{alignment:center;} QTabBar::tab{background:#252733;padding:12px 34px;margin:3px;border-radius:5px;} QTabBar::tab:selected{background:#7254e6;} QTabWidget::pane{border:0;} QGroupBox{border:1px solid #393b48;border-radius:7px;margin-top:12px;padding:8px;} QGroupBox::title{subcontrol-origin:margin;left:12px;} QHeaderView::section{background:#303342;padding:5px;border:0;} QWidget#panel,QWidget#boardColumn{background:#22242e;border:1px solid #30323d;border-radius:9px;} QPushButton#projectCard{background:#2b2e39;border:1px solid #3b3c48;border-radius:8px;color:#eee;text-align:left;padding:13px;font-size:13px;} QPushButton#projectCard:hover{background:#343047;border-color:#9b7cf6;} QWidget#voiceCard{background:#262832;border:1px solid #363843;border-radius:6px;} QPushButton#voiceChoice{background:transparent;color:#dedee8;text-align:left;font-weight:600;padding:5px;} QPushButton#voiceChoice:checked{background:#3b305c;color:#fff;border:1px solid #8b6bf1;} QPushButton#iconButton{background:#30323e;color:#c6b5ff;padding:4px;} QPushButton#iconButton:hover{background:#6248bc;} QScrollArea{border:0;} QLineEdit,QComboBox,QSpinBox{min-height:23px;}");Studio w;w.show();return app.exec();
 }
