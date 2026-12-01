@@ -1,5 +1,10 @@
 #include <QtWidgets>
 #include <QAudioOutput>
+#include <QNetworkAccessManager>
+#include <QNetworkRequest>
+#include <QNetworkReply>
+#include <QSettings>
+#include <QUuid>
 #include <QMediaPlayer>
 #include <QTemporaryDir>
 #include <QDataStream>
@@ -91,6 +96,80 @@ class Studio:public QMainWindow{
  QLineEdit*name;QPlainTextEdit*text;QComboBox*preset;QTabWidget*tabs;Timeline*timeline;QTableWidget*table;
  QDoubleSpinBox *threshold,*ratio,*body,*air,*makeup;QCheckBox *enabled,*duck,*master;
  bool updating=false;
+ QNetworkAccessManager network;
+ QLineEdit *openKey,*googleKey,*textModel,*ttsModel,*brief,*direction;
+ QComboBox *ttsVoice,*style;QSpinBox*targetSeconds;
+ bool busy=false;
+ void apiError(QString message){msg(message);QMessageBox::warning(this,"Inteligência artificial",message);}
+ void request(QString url,QString key,bool google,const QJsonObject& payload,std::function<void(QByteArray)> done,bool get=false){
+  if(busy)return;
+  if(key.trimmed().isEmpty()){apiError("Configure sua chave de API na aba Ajustes.");return;}
+  QNetworkRequest req{QUrl(url)};req.setHeader(QNetworkRequest::ContentTypeHeader,"application/json");req.setTransferTimeout(180000);
+  req.setAttribute(QNetworkRequest::RedirectPolicyAttribute,QNetworkRequest::ManualRedirectPolicy);
+  if(google)req.setRawHeader("x-goog-api-key",key.trimmed().toUtf8());else req.setRawHeader("Authorization","Bearer "+key.trimmed().toUtf8());
+  busy=true;centralWidget()->setEnabled(false);msg("Solicitação à API em andamento...");
+  QNetworkReply*reply=get?network.get(req):network.post(req,QJsonDocument(payload).toJson(QJsonDocument::Compact));
+  connect(reply,&QNetworkReply::finished,this,[this,reply,done,key]{
+   auto bytes=reply->readAll();int status=reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();auto err=reply->error();QString error=reply->errorString();reply->deleteLater();
+   busy=false;centralWidget()->setEnabled(true);
+   if(err!=QNetworkReply::NoError||status<200||status>=300){
+    auto obj=QJsonDocument::fromJson(bytes).object().value("error").toObject();QString detail=obj.value("message").toString();
+    detail.replace(key,"[chave oculta]");error.replace(key,"[chave oculta]");
+    apiError(QString("HTTP %1: %2").arg(status).arg(detail.isEmpty()?error:detail.left(500)));return;
+   }done(bytes);
+  });
+ }
+ void testApi(bool google){
+  request(google?"https://generativelanguage.googleapis.com/v1beta/models":"https://api.openai.com/v1/models",google?googleKey->text():openKey->text(),google,{},[this,google](QByteArray){msg(google?"Conexão Google OK.":"Conexão OpenAI OK.");QMessageBox::information(this,"API","Conexão autorizada. A geração depende do modelo e da cota.");},true);
+ }
+ void createScript(bool improve){
+  QString input=improve?text->toPlainText().trimmed():brief->text().trimmed();
+  if(input.isEmpty()){apiError(improve?"Insira um texto para melhorar.":"Informe os dados do comercial.");return;}
+  if(!text->toPlainText().trimmed().isEmpty()&&QMessageBox::question(this,"Roteiro","Substituir o texto atual pelo resultado da IA?")!=QMessageBox::Yes)return;
+  QString prompt=QString("Produza somente o texto falado de um comercial de rádio em português brasileiro. Estilo: %1. Duração aproximada: %2 segundos. Preserve todos os dados fornecidos, não invente ofertas, datas, endereços ou preços. %3\n\n%4").arg(style->currentText()).arg(targetSeconds->value()).arg(improve?"Melhore este roteiro:":"Crie a partir deste briefing:").arg(input);
+  QJsonArray messages{QJsonObject{{"role","user"},{"content",prompt}}};
+  QJsonObject payload{{"model",textModel->text().trimmed()},{"messages",messages}};
+  request("https://api.openai.com/v1/chat/completions",openKey->text(),false,payload,[this](QByteArray b){
+   auto a=QJsonDocument::fromJson(b).object().value("choices").toArray();QString result=a.isEmpty()?QString():a.at(0).toObject().value("message").toObject().value("content").toString().trimmed();
+   if(result.isEmpty()){apiError("A API retornou um roteiro vazio.");return;}text->setPlainText(result);msg("Roteiro gerado. Revise o conteúdo antes de gravar.");
+  });
+ }
+ void generateVoice(bool autoMix){
+  QString transcript=text->toPlainText().trimmed();
+  if(transcript.isEmpty()){apiError("Escreva ou gere um roteiro primeiro.");return;}
+  if(googleKey->text().trimmed().isEmpty()){apiError("Configure a chave Google em Ajustes.");return;}
+  QString dir=QStandardPaths::writableLocation(QStandardPaths::AppLocalDataLocation)+"/Vozes";
+  if(!QDir().mkpath(dir)){apiError("Não foi possível criar a pasta de vozes.");return;}
+  QString path=dir+"/voz_"+QUuid::createUuid().toString(QUuid::WithoutBraces)+".wav";
+  QJsonObject annotation{{"type","speech_metadata"},{"style",direction->text().trimmed()}};
+  QJsonObject content{{"type","text"},{"text",transcript},{"annotations",QJsonArray{annotation}}};
+  QJsonObject turn{{"type","user_input"},{"content",QJsonArray{content}}};
+  QJsonObject voice{{"voice",ttsVoice->currentText().trimmed()}};
+  QJsonObject config{{"speech_config",QJsonArray{voice}}};
+  QJsonObject payload{{"model",ttsModel->text().trimmed()},{"input",QJsonArray{turn}},{"response_format",QJsonObject{{"type","audio"}}},{"generation_config",config}};
+  request("https://generativelanguage.googleapis.com/v1beta/interactions",googleKey->text(),true,payload,[this,path,autoMix](QByteArray bytes){
+   auto root=QJsonDocument::fromJson(bytes).object();QByteArray wav;
+   for(auto step:root.value("steps").toArray()){auto o=step.toObject();if(o.value("type").toString()!="model_output")continue;for(auto part:o.value("content").toArray()){auto p=part.toObject();if(p.value("type").toString()=="audio")wav=QByteArray::fromBase64(p.value("data").toString().toLatin1());}}
+   if(!wav.startsWith("RIFF")||wav.size()>128*1024*1024){apiError("A API não retornou WAV PCM válido. Verifique modelo e cota.");return;}
+   QSaveFile file(path);if(!file.open(QIODevice::WriteOnly)||file.write(wav)!=wav.size()||!file.commit()){apiError("Não foi possível salvar a voz.");return;}
+   Clip c;if(!loadWav(path,c)){apiError("Voz salva, mas não é compatível com o editor: "+path);return;}
+   c.track=0;for(auto&a:clips)if(a.track==0)c.start=std::max(c.start,a.start+a.duration());
+   if(c.start+c.duration()>LIMIT){msg("Voz salva em "+path+"; limite de duração do editor atingido.");return;}
+   clips.push_back(std::move(c));refresh();tabs->setCurrentIndex(3);msg("Voz gerada e adicionada. Arquivo original preservado.");
+   if(autoMix){enabled->setChecked(true);duck->setChecked(true);master->setChecked(true);play();}
+  });
+ }
+ void apiPage(){
+  QSettings cfg("Catarina","SpotStudioAI");auto*p=new QWidget;auto*l=new QVBoxLayout(p);auto*f=new QFormLayout;l->addLayout(f);
+  openKey=new QLineEdit(qEnvironmentVariable("OPENAI_API_KEY"));openKey->setEchoMode(QLineEdit::Password);
+  googleKey=new QLineEdit(qEnvironmentVariable("GEMINI_API_KEY"));googleKey->setEchoMode(QLineEdit::Password);
+  textModel=new QLineEdit(cfg.value("textModel","gpt-4.1-mini").toString());ttsModel=new QLineEdit(cfg.value("ttsModel","gemini-3.8-flash-tts").toString());
+  f->addRow("OpenAI API Key",openKey);f->addRow("Modelo de texto",textModel);f->addRow("Google API Key",googleKey);f->addRow("Modelo Gemini TTS",ttsModel);
+  auto*note=new QLabel("Chaves mantidas somente nesta sessão (ou variáveis de ambiente). Nenhuma chave é salva no projeto. Chamadas de IA podem gerar cobrança. Edição e exportação continuam offline.");note->setWordWrap(true);l->addWidget(note);
+  auto*row=new QHBoxLayout;l->addLayout(row);btn(row,"Testar OpenAI",[this]{testApi(false);});btn(row,"Testar Google",[this]{testApi(true);});
+  btn(row,"Salvar modelos",[this]{QSettings cfg("Catarina","SpotStudioAI");cfg.setValue("textModel",textModel->text());cfg.setValue("ttsModel",ttsModel->text());msg("Modelos salvos. Chaves permanecem somente em memória.");});
+  l->addStretch();tabs->addTab(p,"Ajustes / APIs");
+ }
  QPushButton*btn(QLayout*l,QString title,std::function<void()> f){auto*b=new QPushButton(title);l->addWidget(b);connect(b,&QPushButton::clicked,this,[f]{f();});return b;}
  QDoubleSpinBox*spin(QFormLayout*l,QString title,double min,double max,double val){auto*s=new QDoubleSpinBox;s->setRange(min,max);s->setValue(val);l->addRow(title,s);return s;}
  Fx settings(){return {threshold->value(),ratio->value(),body->value(),air->value(),makeup->value(),enabled->isChecked(),duck->isChecked(),master->isChecked()};}
@@ -102,16 +181,19 @@ class Studio:public QMainWindow{
  void save(){QString path=QFileDialog::getSaveFileName(this,"Salvar projeto",name->text()+".spot.json","Projeto (*.json)");if(path.isEmpty())return;QJsonArray items;for(auto&c:clips)items.append(QJsonObject{{"path",c.path},{"track",c.track},{"start",c.start},{"trim",c.trim},{"length",c.length},{"gain",c.gain}});auto s=settings();QJsonObject obj{{"name",name->text()},{"text",text->toPlainText()},{"clips",items},{"threshold",s.threshold},{"ratio",s.ratio},{"body",s.body},{"air",s.air},{"makeup",s.makeup},{"enabled",s.active},{"duck",s.duck},{"master",s.master}};QSaveFile f(path);if(f.open(QIODevice::WriteOnly)){f.write(QJsonDocument(obj).toJson());msg(f.commit()?"Projeto salvo.":"Erro ao salvar.");}}
  void open(){QString path=QFileDialog::getOpenFileName(this,"Abrir projeto",{},"Projeto (*.json)");if(path.isEmpty())return;QFile f(path);if(!f.open(QIODevice::ReadOnly))return;auto doc=QJsonDocument::fromJson(f.readAll());if(!doc.isObject()){msg("Projeto inválido.");return;}auto o=doc.object();std::vector<Clip> list;for(auto item:o["clips"].toArray()){auto x=item.toObject();Clip c;if(!loadWav(x["path"].toString(),c)){msg("Áudio ausente ou inválido: "+x["path"].toString());return;}c.track=x["track"].toInt();c.start=x["start"].toDouble();c.trim=x["trim"].toDouble();c.length=x["length"].toDouble();c.gain=x["gain"].toDouble();if(c.track<0||c.track>2||c.start<0||c.trim<0||c.length<=0||c.duration()<=0||c.start+c.duration()>LIMIT||c.gain< -60||c.gain>24){msg("Projeto inválido.");return;}list.push_back(std::move(c));}player.stop();clips=std::move(list);name->setText(o["name"].toString());text->setPlainText(o["text"].toString());threshold->setValue(o["threshold"].toDouble(-20));ratio->setValue(o["ratio"].toDouble(3));body->setValue(o["body"].toDouble(3));air->setValue(o["air"].toDouble(2));makeup->setValue(o["makeup"].toDouble(3));enabled->setChecked(o["enabled"].toBool(true));duck->setChecked(o["duck"].toBool(true));master->setChecked(o["master"].toBool(true));refresh();msg("Projeto aberto.");}
 public:
- Studio(){setWindowTitle("Catarina Spot Studio AI | Nativo 0.1");resize(1200,830);player.setAudioOutput(&out);out.setVolume(.8);
+ Studio(){setWindowTitle("Catarina Spot Studio AI | Nativo 0.2");resize(1200,830);player.setAudioOutput(&out);out.setVolume(.8);
  auto*root=new QWidget;setCentralWidget(root);auto*l=new QVBoxLayout(root);auto*h=new QHBoxLayout;l->addLayout(h);auto*brand=new QLabel("CATARINA  /  SPOT STUDIO AI");brand->setStyleSheet("font-size:22px;font-weight:bold;color:#c8adff;");h->addWidget(brand);h->addStretch();btn(h,"Abrir",[this]{open();});btn(h,"Salvar",[this]{save();});name=new QLineEdit("Novo comercial");l->addWidget(name);tabs=new QTabWidget;l->addWidget(tabs);
- auto*r=new QWidget;auto*rl=new QVBoxLayout(r);rl->addWidget(new QLabel("ROTEIRO DO COMERCIAL"));text=new QPlainTextEdit;text->setPlaceholderText("Digite ou cole o texto...");rl->addWidget(text);btn(rl,"Avançar para Voz",[this]{tabs->setCurrentIndex(1);});tabs->addTab(r,"01  Roteiro");
- auto*v=new QWidget;auto*vl=new QVBoxLayout(v);vl->addWidget(new QLabel("LOCUÇÃO • Importe sua voz OFF"));preset=new QComboBox;preset->addItems({"Comercial Premium","Locutor FM","Super Promocional","Voz Natural","Carro de Som","Institucional"});vl->addWidget(preset);btn(vl,"Importar voz",[this]{importAudio(0);});btn(vl,"Avançar para Trilha",[this]{tabs->setCurrentIndex(2);});vl->addStretch();tabs->addTab(v,"02  Voz");
+ auto*r=new QWidget;auto*rl=new QVBoxLayout(r);rl->addWidget(new QLabel("ROTEIRO DO COMERCIAL"));
+ brief=new QLineEdit;brief->setPlaceholderText("Cliente, ofertas, datas, endereço e informações da campanha");rl->addWidget(brief);
+ auto*opts=new QHBoxLayout;rl->addLayout(opts);style=new QComboBox;style->addItems({"Promocional","Institucional","Emocional","Varejo","Natal","Black Friday","Carro de som"});targetSeconds=new QSpinBox;targetSeconds->setRange(10,120);targetSeconds->setValue(30);targetSeconds->setSuffix(" s");opts->addWidget(new QLabel("Estilo"));opts->addWidget(style,1);opts->addWidget(new QLabel("Duração aproximada"));opts->addWidget(targetSeconds);btn(opts,"Criar com IA",[this]{createScript(false);});btn(opts,"Melhorar texto",[this]{createScript(true);});text=new QPlainTextEdit;text->setPlaceholderText("Digite ou cole o texto...");rl->addWidget(text);btn(rl,"Avançar para Voz",[this]{tabs->setCurrentIndex(1);});tabs->addTab(r,"01  Roteiro");
+ auto*v=new QWidget;auto*vl=new QVBoxLayout(v);vl->addWidget(new QLabel("LOCUÇÃO • Importe sua voz OFF"));preset=new QComboBox;preset->addItems({"Comercial Premium","Locutor FM","Super Promocional","Voz Natural","Carro de Som","Institucional"});vl->addWidget(preset);ttsVoice=new QComboBox;ttsVoice->setEditable(true);ttsVoice->addItems({"Kore","Puck","Charon","Fenrir","Aoede","Zephyr","Orus","Leda","Achird","Algenib","Algieba","Alnilam","Autonoe","Callirrhoe","Despina","Enceladus","Erinome","Gacrux","Iapetus","Laomedeia","Pulcherrima","Rasalgethi","Sadachbia","Sadaltager","Schedar","Sulafat","Umbriel","Vindemiatrix","Zubenelgenubi","Achernar"});vl->addWidget(new QLabel("Voz Gemini (nome ou ID)"));vl->addWidget(ttsVoice);direction=new QLineEdit("Locução comercial brasileira, empolgante, clara, com presença e energia natural.");vl->addWidget(new QLabel("Instrução de interpretação (não será lida)"));vl->addWidget(direction);
+ btn(vl,"Gerar locução com Gemini",[this]{generateVoice(false);});btn(vl,"Gerar locução + Auto Mix",[this]{generateVoice(true);});btn(vl,"Importar voz",[this]{importAudio(0);});btn(vl,"Avançar para Trilha",[this]{tabs->setCurrentIndex(2);});vl->addStretch();tabs->addTab(v,"02  Voz");
  auto*t=new QWidget;auto*tl=new QVBoxLayout(t);tl->addWidget(new QLabel("TRILHAS E EFEITOS LOCAIS"));btn(tl,"Importar trilha",[this]{importAudio(1);});btn(tl,"Importar efeitos",[this]{importAudio(2);});btn(tl,"Avançar para Resultado",[this]{tabs->setCurrentIndex(3);});tl->addStretch();tabs->addTab(t,"03  Trilha");
  auto*m=new QWidget;auto*ml=new QVBoxLayout(m);auto*tools=new QHBoxLayout;ml->addLayout(tools);btn(tools,"+ Voz",[this]{importAudio(0);});btn(tools,"+ Trilha",[this]{importAudio(1);});btn(tools,"+ Efeito",[this]{importAudio(2);});btn(tools,"Dividir ao meio",[this]{int i=table->currentRow();if(i<0||i>=int(clips.size()))return;auto&c=clips[size_t(i)];double half=c.duration()/2;if(half<.02)return;Clip b=c;b.start+=half;b.trim+=half;b.length=half;c.length=half;clips.push_back(std::move(b));refresh();});btn(tools,"Excluir",[this]{int i=table->currentRow();if(i>=0&&i<int(clips.size())){clips.erase(clips.begin()+i);refresh();}});
  timeline=new Timeline;timeline->clips=&clips;ml->addWidget(timeline);table=new QTableWidget(0,6);table->setHorizontalHeaderLabels({"Pista","Arquivo","Início (s)","Recorte (s)","Duração (s)","Ganho (dB)"});table->horizontalHeader()->setSectionResizeMode(QHeaderView::Stretch);table->setSelectionBehavior(QAbstractItemView::SelectRows);ml->addWidget(table);
  connect(table,&QTableWidget::cellChanged,this,[this](int i,int k){if(updating||i<0||i>=int(clips.size())||k<2)return;bool ok=false;double x=table->item(i,k)->text().toDouble(&ok);auto&c=clips[size_t(i)];double a=c.start,b=c.trim,n=c.length,g=c.gain;if(ok&&std::isfinite(x)){if(k==2)a=x;if(k==3)b=x;if(k==4)n=x;if(k==5)g=x;if(a>=0&&b>=0&&b<double(c.pcm.size()/c.channels)/c.rate&&n>0&&a+std::min(n,double(c.pcm.size()/c.channels)/c.rate-b)<=LIMIT&&g>=-60&&g<=24){c.start=a;c.trim=b;c.length=n;c.gain=g;}}refresh();});
  auto*grp=new QGroupBox("VOICE PROCESSOR • Compressor e encorpamento");auto*form=new QFormLayout(grp);enabled=new QCheckBox("Processar voz");enabled->setChecked(true);form->addRow(enabled);threshold=spin(form,"Threshold (dB)",-60,0,-20);ratio=spin(form,"Ratio",1,20,3);body=spin(form,"Corpo (dB)",-12,12,3);air=spin(form,"Presença (dB)",-12,12,2);makeup=spin(form,"Ganho (dB)",-12,24,3);duck=new QCheckBox("Ducking");duck->setChecked(true);master=new QCheckBox("Normalizar pico");master->setChecked(true);form->addRow(duck,master);ml->addWidget(grp);
- auto*bar=new QHBoxLayout;ml->addLayout(bar);btn(bar,"Pré-escutar",[this]{play();});btn(bar,"Parar",[this]{player.stop();});btn(bar,"Auto Mix & Master",[this]{enabled->setChecked(true);duck->setChecked(true);master->setChecked(true);play();});btn(bar,"Exportar voz WAV",[this]{exportAudio(true);});btn(bar,"Exportar comercial",[this]{exportAudio(false);});tabs->addTab(m,"04  Resultado / Editor");
+ auto*bar=new QHBoxLayout;ml->addLayout(bar);btn(bar,"Pré-escutar",[this]{play();});btn(bar,"Parar",[this]{player.stop();});btn(bar,"Auto Mix & Master",[this]{enabled->setChecked(true);duck->setChecked(true);master->setChecked(true);play();});btn(bar,"Exportar voz WAV",[this]{exportAudio(true);});btn(bar,"Exportar comercial",[this]{exportAudio(false);});tabs->addTab(m,"04  Resultado / Editor");apiPage();
  connect(&player,&QMediaPlayer::positionChanged,this,[this](qint64 ms){timeline->pos=ms/1000.;timeline->update();});
  connect(preset,&QComboBox::currentIndexChanged,this,[this](int i){const double p[6][5]={{-20,3,3,2,3},{-24,4,5,3,4},{-25,5,3,5,4},{-14,2,1,1,0},{-26,5,0,6,4},{-18,2.5,2,2,2}};if(i<0||i>=6)return;threshold->setValue(p[i][0]);ratio->setValue(p[i][1]);body->setValue(p[i][2]);air->setValue(p[i][3]);makeup->setValue(p[i][4]);});msg("Versão experimental • edição offline");
  }
