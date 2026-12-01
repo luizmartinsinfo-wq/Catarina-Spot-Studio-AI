@@ -1,0 +1,41 @@
+name: Windows x64 - Spot Studio Nativo
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Qt
+        uses: jurplel/install-qt-action@v4
+        with:
+          version: '6.8.3'
+          host: windows
+          target: desktop
+          arch: win64_msvc2022_64
+          modules: qtmultimedia
+          cache: true
+      - name: Configure
+        run: cmake -S . -B build -G "Visual Studio 17 2022" -A x64
+      - name: Build
+        run: cmake --build build --config Release --parallel
+      - name: Deploy and test
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item build/Release/CatarinaSpotStudio.exe dist/
+          windeployqt --release --compiler-runtime dist/CatarinaSpotStudio.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $p = Start-Process -FilePath (Resolve-Path dist/CatarinaSpotStudio.exe) -ArgumentList '--self-test' -Wait -PassThru
+          if ($p.ExitCode -ne 0) { exit $p.ExitCode }
+      - name: Package
+        uses: actions/upload-artifact@v4
+        with:
+          name: Catarina-Spot-Studio-AI-Nativo-Windows-x64
+          path: dist/
+          if-no-files-found: error
