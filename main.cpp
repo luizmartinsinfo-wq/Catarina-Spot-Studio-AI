@@ -488,21 +488,59 @@ class Studio:public QMainWindow{
   c.trim=double(a)/c.rate;c.length=double(b-a+1)/c.rate;c.fadeIn=std::min(c.fadeIn,c.length/2);c.fadeOut=std::min(c.fadeOut,c.length/2);return true;
  }
  // Detect only sustained, very quiet regions. Source PCM remains immutable.
- static std::vector<Clip> compactVoice(const Clip& source,double minimum,double keep,double thresholdDb,double& removed,int& cuts){
-  removed=0;cuts=0;if(source.track!=0||source.rate<1||source.channels<1)return {source};
-  const int first=int(source.trim*source.rate),last=std::min(int(source.pcm.size()/source.channels),first+int(source.duration()*source.rate));
+ struct PauseOptions{double minimum=.30,keep=.15,threshold=-38;bool automatic=true;};
+ static PauseOptions pauseOptions(){
+  QSettings cfg("Catarina","SpotStudioAI");PauseOptions p;
+  p.minimum=std::clamp(cfg.value("pauses/minimum",.30).toDouble(),.15,2.);
+  p.keep=std::clamp(cfg.value("pauses/keep",.15).toDouble(),.06,.8);
+  if(p.keep>=p.minimum)p.keep=std::max(.06,p.minimum-.05);
+  p.threshold=std::clamp(cfg.value("pauses/threshold",-38).toDouble(),-65.,-20.);
+  p.automatic=cfg.value("pauses/automatic",true).toBool();return p;
+ }
+ static void savePauseOptions(const PauseOptions& p){
+  QSettings cfg("Catarina","SpotStudioAI");cfg.setValue("pauses/minimum",p.minimum);cfg.setValue("pauses/keep",p.keep);cfg.setValue("pauses/threshold",p.threshold);cfg.setValue("pauses/automatic",p.automatic);cfg.sync();
+ }
+ struct PauseReport{double threshold=-38,longest=0,quietTotal=0;int candidates=0;QStringList regions;};
+ static std::vector<Clip> compactVoice(const Clip& source,double minimum,double keep,double thresholdDb,double& removed,int& cuts,bool automatic=false,PauseReport* report=nullptr){
+  removed=0;cuts=0;if(report)*report=PauseReport{};
+  if(source.track!=0||source.rate<1||source.channels<1||keep>=minimum)return {source};
+  const int total=int(source.pcm.size()/source.channels),first=std::clamp(int(source.trim*source.rate),0,total),last=std::clamp(first+int(source.duration()*source.rate),first,total);
   const int block=std::max(1,source.rate/100),minFrames=int(minimum*source.rate),keepFrames=int(keep*source.rate);
-  const float limit=amp(thresholdDb);const auto& pcm=source.pcm;
-  std::vector<std::pair<int,int>> gaps;
-  int silence=-1;
+  const auto& pcm=source.pcm;
+  struct Window{int a,b;double db,peak;bool quiet;};std::vector<Window> windows;std::vector<double> levels;
   for(int a=first;a<last;a+=block){
-   int b=std::min(a+block,last);double power=0;float peak=0;
-   for(int j=a;j<b;j++)for(int ch=0;ch<source.channels;ch++){float x=pcm[j*source.channels+ch];power+=double(x)*x;peak=std::max(peak,std::abs(x));}
-   bool quiet=std::sqrt(power/std::max(1,(b-a)*source.channels))<limit&&peak<limit*2.5;
-   if(quiet){if(silence<0)silence=a;}
-   else if(silence>=0){if(silence>first&&a-silence>=minFrames&&a-silence>keepFrames&&gaps.size()<40){
-     int left=silence+keepFrames/2,right=a-(keepFrames-keepFrames/2);if(right>left)gaps.emplace_back(left,right);
-    }silence=-1;}
+   int b=std::min(a+block,last);double power=0,peak=0;
+   for(int j=a;j<b;j++)for(int ch=0;ch<source.channels;ch++){double x=pcm[j*source.channels+ch];power+=x*x;peak=std::max(peak,std::abs(x));}
+   double db=dbLevel(std::sqrt(power/std::max(1,(b-a)*source.channels)));
+   windows.push_back({a,b,db,dbLevel(peak),false});levels.push_back(db);
+  }
+  if(windows.empty())return {source};
+  if(automatic){
+   std::sort(levels.begin(),levels.end());double floor=levels[size_t((levels.size()-1)*.12)],speech=levels[size_t((levels.size()-1)*.80)];
+   // Do not raise the threshold into normal speech. A weak separation falls back to the manual setting.
+   if(speech-floor>=15)thresholdDb=std::clamp(std::min(floor+10,speech-17),-55.,-28.);
+  }
+  if(report)report->threshold=thresholdDb;
+  for(auto& w:windows)w.quiet=w.db<=thresholdDb&&w.peak<=thresholdDb+18;
+  // Bridge only brief, moderately louder interruptions in otherwise quiet regions.
+  // Strong speech transients are never bridged.
+  for(size_t i=1;i<windows.size();){
+   if(windows[i].quiet){i++;continue;}
+   size_t j=i;bool mild=true;while(j<windows.size()&&!windows[j].quiet){if(windows[j].db>thresholdDb+8||windows[j].peak>thresholdDb+20)mild=false;j++;}
+   if(j<windows.size()&&windows[i-1].quiet&&mild&&windows[j-1].b-windows[i].a<=int(source.rate*.035))for(size_t k=i;k<j;k++)windows[k].quiet=true;
+   i=j;
+  }
+  std::vector<std::pair<int,int>> gaps;
+  for(size_t i=0;i<windows.size();){
+   if(!windows[i].quiet){i++;continue;}size_t j=i+1;while(j<windows.size()&&windows[j].quiet)j++;
+   int a=windows[i].a,b=windows[j-1].b,n=b-a;
+   if(a>first&&b<last){
+    if(report){report->longest=std::max(report->longest,double(n)/source.rate);report->quietTotal+=double(n)/source.rate;}
+    if(n>=minFrames&&n>keepFrames&&gaps.size()<200){
+     int left=a+keepFrames/2,right=b-(keepFrames-keepFrames/2);
+     if(right>left){gaps.emplace_back(left,right);if(report){report->candidates++;if(report->regions.size()<12)report->regions<<QString("%1 s — pausa %2 s; retirar %3 s").arg(source.start+double(a-first)/source.rate,0,'f',2).arg(double(n)/source.rate,0,'f',2).arg(double(right-left)/source.rate,0,'f',2);}}
+    }
+   }i=j;
   }
   if(gaps.empty())return {source};
   std::vector<Clip> parts;int cursor=first;double position=source.start;
@@ -559,13 +597,29 @@ class Studio:public QMainWindow{
  }
  void compactSelectedVoice(){
   int index=selectedClip();if(index<0||clips[size_t(index)].track!=0){msg("Selecione uma locução na edição.");return;}
-  QDialog d(this);d.setWindowTitle("Reduzir pausas da voz");auto*l=new QVBoxLayout(&d);l->addWidget(heading("Remoção inteligente de pausas",20));l->addWidget(muted("Detecta regiões muito silenciosas no interior da locução. Mantém pausas naturais; outras pistas permanecem na mesma posição."));
-  auto*f=new QFormLayout;l->addLayout(f);auto*minimum=spin(f,"Pausa mínima (s)",.25,2,.5);minimum->setDecimals(2);auto*keep=spin(f,"Pausa preservada (s)",.12,.8,.24);keep->setDecimals(2);auto*level=spin(f,"Limite de silêncio (dBFS)",-60,-35,-48);
-  auto*row=new QHBoxLayout;l->addLayout(row);row->addStretch();smallButton(row,"Cancelar",[&]{d.reject();});smallButton(row,"Analisar",[&]{if(keep->value()<minimum->value())d.accept();else QMessageBox::information(&d,"Pausas","A pausa preservada deve ser menor que a mínima.");});
+  QDialog d(this);d.setWindowTitle("Reduzir pausas da voz");d.resize(570,490);auto*l=new QVBoxLayout(&d);l->setContentsMargins(20,18,20,18);l->addWidget(heading("Remoção inteligente de pausas",20));l->addWidget(muted("Detecta pausas internas pela energia da voz original, tolerando breves ruídos fracos. Outras pistas não serão deslocadas. Os últimos parâmetros serão lembrados."));
+  auto p=pauseOptions();auto*f=new QFormLayout;l->addLayout(f);
+  auto*minimum=spin(f,"Pausa mínima (s)",.15,2,p.minimum);minimum->setDecimals(2);minimum->setSingleStep(.05);
+  auto*keep=spin(f,"Pausa preservada (s)",.06,.8,p.keep);keep->setDecimals(2);keep->setSingleStep(.02);
+  auto*level=spin(f,"Limite manual (dBFS)",-65,-20,p.threshold);level->setDecimals(1);level->setSingleStep(2);
+  auto*automatic=new QCheckBox("Sensibilidade automática conforme a locução");automatic->setChecked(p.automatic);l->addWidget(automatic);level->setEnabled(!p.automatic);connect(automatic,&QCheckBox::toggled,level,&QWidget::setDisabled);
+  auto*result=new QPlainTextEdit;result->setReadOnly(true);result->setPlaceholderText("Clique em Analisar para ver as pausas detectadas, duração e limite efetivamente utilizado.");l->addWidget(result,1);
+  auto*row=new QHBoxLayout;l->addLayout(row);smallButton(row,"Restaurar padrão",[=]{minimum->setValue(.30);keep->setValue(.15);level->setValue(-38);automatic->setChecked(true);});row->addStretch();smallButton(row,"Fechar",[&]{d.reject();});
+  std::vector<Clip> parts;double removed=0;int cuts=0;
+  auto*apply=new QPushButton("Aplicar cortes");apply->setEnabled(false);
+  auto invalidate=[&]{apply->setEnabled(false);result->clear();};
+  connect(minimum,&QDoubleSpinBox::valueChanged,&d,[&](double){invalidate();});connect(keep,&QDoubleSpinBox::valueChanged,&d,[&](double){invalidate();});connect(level,&QDoubleSpinBox::valueChanged,&d,[&](double){invalidate();});connect(automatic,&QCheckBox::toggled,&d,[&](bool){invalidate();});
+  smallButton(row,"Analisar",[&]{
+   if(keep->value()>=minimum->value()){result->setPlainText("A pausa preservada deve ser menor que a mínima.");apply->setEnabled(false);return;}
+   PauseOptions chosen{minimum->value(),keep->value(),level->value(),automatic->isChecked()};savePauseOptions(chosen);
+   PauseReport info;parts=compactVoice(clips[size_t(index)],chosen.minimum,chosen.keep,chosen.threshold,removed,cuts,chosen.automatic,&info);
+   QString summary=QString("Limite usado: %1 dBFS\nMaior pausa detectada: %2 s\n%3 pausa(s) elegível(is); redução de %4 s.\n").arg(info.threshold,0,'f',1).arg(info.longest,0,'f',2).arg(cuts).arg(removed,0,'f',2);
+   if(cuts)summary+="\n"+info.regions.join("\n")+(cuts>12?"\n...":"");
+   else summary+="\nTente reduzir a pausa mínima ou desligar o modo automático e aumentar o limite (por exemplo, de -38 para -34 dBFS). Confira se não há cortes de fala.";
+   result->setPlainText(summary);apply->setEnabled(cuts>0);
+  });
+  row->addWidget(apply);connect(apply,&QPushButton::clicked,&d,[&]{if(cuts>0)d.accept();});
   if(d.exec()!=QDialog::Accepted)return;
-  double removed=0;int cuts=0;auto parts=compactVoice(clips[size_t(index)],minimum->value(),keep->value(),level->value(),removed,cuts);
-  if(!cuts){msg("Nenhuma pausa interna acima do limite.");return;}
-  if(QMessageBox::question(this,"Confirmar edição",QString("%1 pausa(s) detectada(s). Redução de %2 s. Aplicar? Outras pistas não serão deslocadas.").arg(cuts).arg(removed,0,'f',2))!=QMessageBox::Yes)return;
   rememberEdit();clips.erase(clips.begin()+index);clips.insert(clips.begin()+index,parts.begin(),parts.end());refresh();selectEditorClip(index);saveCurrent();msg(QString("%1 pausa(s) reduzida(s); %2 s removidos.").arg(cuts).arg(removed,0,'f',2));
  }
  void finishMusic(){
@@ -590,7 +644,7 @@ class Studio:public QMainWindow{
   if(clips.empty()){msg("Importe ou gere áudio primeiro.");return;}
   auto next=clips;int trims=0,pauses=0;double removed=0;
   if(trimEdges)for(auto&c:next)if(trimVoiceEdges(c))trims++;
-  if(compactPauses&&std::count_if(next.begin(),next.end(),[](const Clip& c){return c.track==0;})==1){auto it=std::find_if(next.begin(),next.end(),[](const Clip& c){return c.track==0;});auto parts=compactVoice(*it,.5,.24,-48,removed,pauses);if(pauses){auto index=std::distance(next.begin(),it);next.erase(it);next.insert(next.begin()+index,parts.begin(),parts.end());}}
+  if(compactPauses&&std::count_if(next.begin(),next.end(),[](const Clip& c){return c.track==0;})==1){auto it=std::find_if(next.begin(),next.end(),[](const Clip& c){return c.track==0;});auto opt=pauseOptions();auto parts=compactVoice(*it,opt.minimum,opt.keep,opt.threshold,removed,pauses,opt.automatic);if(pauses){auto index=std::distance(next.begin(),it);next.erase(it);next.insert(next.begin()+index,parts.begin(),parts.end());}}
   bool hasBed=std::any_of(next.begin(),next.end(),[](const Clip&c){return c.track==1;});
   QString note;
   if(fitTrack&&hasBed&&!(naturalEnd?naturalBed(next,.8,note):fitBed(next,.5,note))){QMessageBox::warning(this,"Auto Producer",note);return;}
@@ -1151,6 +1205,9 @@ class Studio:public QMainWindow{
 public:
  static bool selfTestProducer(){
   Clip speech;speech.track=0;speech.rate=10000;speech.channels=1;speech.length=3;speech.pcm.resize(30000);for(int i=0;i<30000;i++)speech.pcm[i]=(i<10000||i>=20000)?.2f:0.f;double removed=0;int cuts=0;auto pieces=compactVoice(speech,.5,.24,-48,removed,cuts);if(cuts!=1||pieces.size()!=2||std::abs(removed-.76)>.02||std::abs(projectEnd(pieces)-2.24)>.02)return false;
+  Clip noisy=speech;for(int i=10000;i<20000;i++)noisy.pcm[i]=.009f;for(int i=14000;i<14200;i++)noisy.pcm[i]=.022f;
+  PauseReport info;auto noisyParts=compactVoice(noisy,.30,.15,-38,removed,cuts,false,&info);if(cuts!=1||noisyParts.size()!=2||std::abs(removed-.85)>.03)return false;
+  auto adaptiveParts=compactVoice(noisy,.30,.15,-38,removed,cuts,true,&info);if(cuts!=1||adaptiveParts.size()!=2||info.threshold>=-20)return false;
   Clip music;music.track=1;music.rate=10000;music.channels=1;music.length=10;music.pcm.resize(100000);std::vector<Clip> arranged{speech,music};QString naturalError;if(!naturalBed(arranged,.8,naturalError)||std::abs(projectEnd(arranged)-3.8)>.001||std::abs(arranged.back().trim+arranged.back().duration()-10)>.001||arranged.back().fadeOut!=0)return false;
   Clip c;c.track=0;c.rate=10000;c.channels=1;c.length=2;c.pcm.resize(20000);for(int i=5000;i<15000;i++)c.pcm[i]=.2f;
   if(!trimVoiceEdges(c)||c.trim<.37||c.trim>.39||c.duration()<1.23||c.duration()>1.25)return false;
@@ -1161,9 +1218,9 @@ public:
   QJsonArray bad{QJsonObject{{"op","ratio"},{"target","all"},{"value",0}}};
   return !prepareAIPlan(bad,next,fx,changes,error);
  }
- Studio(){setWindowTitle("Catarina Spot Studio AI | Nativo 0.13");resize(1200,830);player.setAudioOutput(&out);out.setVolume(.8);
+ Studio(){setWindowTitle("Catarina Spot Studio AI | Nativo 0.13a");resize(1200,830);player.setAudioOutput(&out);out.setVolume(.8);
  auto*root=new QWidget;setCentralWidget(root);auto*shell=new QVBoxLayout(root);shell->setContentsMargins(16,10,16,8);shell->setSpacing(8);
- auto*h=new QHBoxLayout;shell->addLayout(h);auto*brand=new QLabel("◉  CATARINA  /  SPOT STUDIO AI");brand->setStyleSheet("font-size:20px;font-weight:bold;color:#c8adff;");h->addWidget(brand);h->addStretch();auto*version=muted("ESTÚDIO DE PRODUÇÃO  •  R13");h->addWidget(version);
+ auto*h=new QHBoxLayout;shell->addLayout(h);auto*brand=new QLabel("◉  CATARINA  /  SPOT STUDIO AI");brand->setStyleSheet("font-size:20px;font-weight:bold;color:#c8adff;");h->addWidget(brand);h->addStretch();auto*version=muted("ESTÚDIO DE PRODUÇÃO  •  R13a");h->addWidget(version);
  auto*gear=smallButton(h,"⚙",[this]{apiDialog->show();apiDialog->raise();apiDialog->activateWindow();});gear->setToolTip("Configurações do estúdio");gear->setAccessibleName("Configurações do estúdio");gear->setFixedSize(36,32);gear->setStyleSheet("QPushButton{background:#252733;color:#aaa9b6;font-size:18px;padding:0;} QPushButton:hover{background:#353745;color:#fff;}");
  pages=new QStackedWidget;shell->addWidget(pages,1);makeHome();workPage=new QWidget;auto*l=new QVBoxLayout(workPage);l->setContentsMargins(18,8,18,8);l->setSpacing(12);pages->addWidget(workPage);
  auto*projectBar=new QHBoxLayout;l->addLayout(projectBar);smallButton(projectBar,"‹ Projetos",[this]{goHome();});name=new QLineEdit("Novo comercial");name->setMaximumWidth(440);projectBar->addWidget(name,1);projectStatus=new QComboBox;projectStatus->addItems(phases);projectBar->addWidget(projectStatus);projectBar->addStretch();smallButton(projectBar,"Salvar",[this]{save();});
