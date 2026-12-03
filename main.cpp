@@ -28,13 +28,37 @@
 #include <vector>
 constexpr int RATE=48000, LIMIT=180;
 struct GainPoint {double time=0,db=0;};
+struct WavePeak {float low=0,high=0;};
 struct Clip {
  QString path; int track=0, rate=0, channels=0;
  QVector<float> pcm;
+ QVector<WavePeak> peakCache;
  QVector<GainPoint> automation;
  double start=0, trim=0, length=0, gain=0, fadeIn=0, fadeOut=0;
  double duration() const {return std::max(0.,std::min(length,double(pcm.size()/channels)/rate-trim));}
 };
+static constexpr int PEAK_BLOCK=64;
+static void buildPeakCache(Clip& c){
+ c.peakCache.clear();if(c.channels<1)return;int frames=int(c.pcm.size()/c.channels);
+ c.peakCache.resize(((frames+PEAK_BLOCK-1)/PEAK_BLOCK)*c.channels);const auto& pcm=c.pcm;
+ for(int a=0;a<frames;a+=PEAK_BLOCK)for(int ch=0;ch<c.channels;ch++){
+  WavePeak peak;for(int j=a;j<std::min(frames,a+PEAK_BLOCK);j++){float x=pcm[j*c.channels+ch];peak.low=std::min(peak.low,x);peak.high=std::max(peak.high,x);}c.peakCache[(a/PEAK_BLOCK)*c.channels+ch]=peak;
+ }
+}
+static WavePeak rawPeak(const Clip& c,int a,int b,int ch){
+ WavePeak peak;int frames=int(c.pcm.size()/c.channels);a=std::clamp(a,0,frames);b=std::clamp(b,a,frames);
+ const auto& pcm=c.pcm;const auto& cache=c.peakCache;
+ while(a<b){if(a%PEAK_BLOCK==0&&b-a>=PEAK_BLOCK&&cache.size()>(a/PEAK_BLOCK)*c.channels+ch){auto v=cache.at((a/PEAK_BLOCK)*c.channels+ch);peak.low=std::min(peak.low,v.low);peak.high=std::max(peak.high,v.high);a+=PEAK_BLOCK;}
+  else{float v=pcm[a*c.channels+ch];peak.low=std::min(peak.low,v);peak.high=std::max(peak.high,v);a++;}}
+ return peak;
+}
+static std::vector<Clip> removeClipRegion(const Clip& source,double from,double to,bool closeGap){
+ double len=source.duration();double a=std::clamp(from-source.start,0.,len),b=std::clamp(to-source.start,a,len);
+ if(b-a<.001)return {source};std::vector<Clip> result;
+ if(a>.001){Clip left=source;left.length=a;left.fadeIn=std::min(left.fadeIn,a);left.fadeOut=std::min(.005,a/2);result.push_back(std::move(left));}
+ if(len-b>.001){Clip right=source;right.start=source.start+(closeGap?a:b);right.trim=source.trim+b;right.length=len-b;right.fadeIn=std::min(.005,right.length/2);right.fadeOut=std::min(right.fadeOut,right.length);result.push_back(std::move(right));}
+ return result;
+}
 static bool loadWav(QString path,Clip &c){
  QFile f(path); if(!f.open(QIODevice::ReadOnly))return false;
  QDataStream d(&f);d.setByteOrder(QDataStream::LittleEndian);
@@ -53,7 +77,7 @@ static bool loadWav(QString path,Clip &c){
  if(data.size()/(2*ch)>qint64(hz)*LIMIT)return false;
  c.path=path;c.channels=ch;c.rate=int(hz);c.pcm.resize(size_t(data.size()/2));c.length=double(c.pcm.size()/ch)/hz;
  const auto*p=reinterpret_cast<const unsigned char*>(data.constData());
- for(size_t i=0;i<c.pcm.size();i++){int n=int(p[2*i])|(int(p[2*i+1])<<8);if(n>=32768)n-=65536;c.pcm[i]=n/32768.f;}return true;
+ for(size_t i=0;i<c.pcm.size();i++){int n=int(p[2*i])|(int(p[2*i+1])<<8);if(n>=32768)n-=65536;c.pcm[i]=n/32768.f;}buildPeakCache(c);return true;
 }
 static bool writeWav(QString path,const std::vector<float>&samples){
  QSaveFile f(path);if(!f.open(QIODevice::WriteOnly))return false;
@@ -264,6 +288,7 @@ public: Fx fx;explicit DynamicsGraph(QWidget*p=nullptr):QWidget(p){setMinimumHei
 class Timeline:public QWidget{
  enum Mode{Move=0,TrimLeft,TrimRight,FadeIn,FadeOut,Gain,Cursor,Automation};
  int dragPoint=-1;
+ bool rangeDrag=false;double rangeAnchor=0;
  int dragIndex=-1,dragMode=Move;double dragX=0,dragY=0,dragStart=0,dragTrim=0,dragLength=0,dragEnd=30,dragGain=0,dragFade=0;bool changed=false,cursorDrag=false;
  double gainY(const QRect& r,double g)const{
   double mid=r.top()+r.height()*.55,top=r.top()+28,bottom=r.bottom()-9;
@@ -304,7 +329,11 @@ class Timeline:public QWidget{
   pos=std::clamp(timeFor(x),0.,std::min(span(),double(LIMIT)));if(seek)seek(pos);update();
  }
 public:
- std::vector<Clip>*clips=nullptr;double pos=0;int selected=-1;bool snap=true,adjustedWave=true,automationMode=false;
+ std::vector<Clip>*clips=nullptr;double pos=0;int selected=-1;bool snap=true,adjustedWave=true,automationMode=false,regionMode=false;
+ int rangeClip=-1;double rangeStart=0,rangeEnd=0;
+ std::function<void()> rangeChanged;std::function<void(int)> zoomBy;std::function<void(int)> panBy;
+ bool hasRange()const{return rangeClip>=0&&clips&&rangeClip<int(clips->size())&&rangeEnd-rangeStart>=.001;}
+ void clearRange(){rangeClip=-1;rangeStart=rangeEnd=0;rangeDrag=false;if(rangeChanged)rangeChanged();update();}
  std::function<void(int)> selectClip;std::function<void()> beginEdit,endEdit;std::function<void(double)> seek;
  std::function<void(int,double,QPoint)> contextClip;
  Timeline(){setMinimumHeight(330);setMouseTracking(true);setFocusPolicy(Qt::StrongFocus);}
@@ -316,17 +345,19 @@ public:
  int hit(QPoint p)const{if(!clips)return -1;for(int i=int(clips->size())-1;i>=0;i--)if(clipRect((*clips)[size_t(i)]).contains(p))return i;return -1;}
  void mousePressEvent(QMouseEvent*e)override{
   if(e->button()!=Qt::LeftButton||!clips)return;setFocus();auto p=e->position().toPoint();int i=hit(p);
-  if(p.x()>=95&&(p.y()<32||i<0)){cursorDrag=true;placeCursor(p.x());return;}
+  if(p.x()>=95&&(p.y()<32||i<0)){clearRange();cursorDrag=true;placeCursor(p.x());return;}
   if(i<0)return;
-  selected=i;if(selectClip)selectClip(i);auto&c=(*clips)[size_t(i)];QRect r=clipRect(c);
+  clearRange();selected=i;if(selectClip)selectClip(i);auto&c=(*clips)[size_t(i)];QRect r=clipRect(c);
+  if(regionMode||(e->modifiers()&Qt::ShiftModifier)){rangeClip=i;rangeAnchor=std::clamp(timeFor(p.x()),c.start,c.start+c.duration());rangeStart=rangeEnd=rangeAnchor;rangeDrag=true;pos=rangeAnchor;if(seek)seek(pos);if(rangeChanged)rangeChanged();update();return;}
   int mode=modeAt(c,r,e->position());if(mode==Move&&std::abs(p.x()-xFor(pos))<=4){cursorDrag=true;placeCursor(p.x());return;}
   dragEnd=span();dragIndex=i;dragX=e->position().x();dragY=e->position().y();dragStart=c.start;dragTrim=c.trim;dragLength=c.duration();dragGain=c.gain;dragMode=mode;dragPoint=mode==Automation?pointAt(c,r,e->position()):-1;dragFade=mode==FadeIn?c.fadeIn:c.fadeOut;changed=false;update();
  }
  void mouseMoveEvent(QMouseEvent*e)override{
   if(!clips)return;auto p=e->position().toPoint();
+  if(rangeDrag&&(e->buttons()&Qt::LeftButton)&&rangeClip>=0&&rangeClip<int(clips->size())){const auto& c=(*clips)[size_t(rangeClip)];double t=std::clamp(timeFor(p.x()),c.start,c.start+c.duration());rangeStart=std::min(rangeAnchor,t);rangeEnd=std::max(rangeAnchor,t);if(rangeChanged)rangeChanged();update();return;}
   if(cursorDrag&&(e->buttons()&Qt::LeftButton)){placeCursor(p.x());return;}
   if(dragIndex<0){
-   int i=hit(p);if(i<0){setCursor(p.x()>=95?Qt::IBeamCursor:Qt::ArrowCursor);return;}
+   int i=hit(p);if(i<0){setCursor(p.x()>=95?Qt::IBeamCursor:Qt::ArrowCursor);return;}if(regionMode||(e->modifiers()&Qt::ShiftModifier)){setCursor(Qt::IBeamCursor);setToolTip("Arraste para marcar um trecho; Delete remove a seleção");return;}
    auto&c=(*clips)[size_t(i)];int mode=modeAt(c,clipRect(c),e->position());setCursor(mode==Gain||mode==Automation?Qt::SizeVerCursor:mode==Move?Qt::OpenHandCursor:Qt::SizeHorCursor);
    setToolTip(mode==Automation?"Arraste o ponto para ajustar o volume neste trecho":mode==Gain?"Arraste a linha para ajustar o ganho do clipe":mode==FadeIn?"Arraste o ponto para ajustar o fade-in":mode==FadeOut?"Arraste o ponto para ajustar o fade-out":mode==Move?"Arraste para mover; clique para posicionar o cursor":"Arraste a borda para recortar");return;
   }
@@ -349,27 +380,29 @@ public:
   update();
  }
  void mouseReleaseEvent(QMouseEvent*e)override{
+  if(rangeDrag){rangeDrag=false;if(!hasRange())clearRange();return;}
   if(cursorDrag){cursorDrag=false;return;}
   if(dragIndex>=0){int mode=dragMode;dragIndex=-1;if(changed){if(endEdit)endEdit();}else if(mode==Move)placeCursor(e->position().x());changed=false;update();}
  }
  void mouseDoubleClickEvent(QMouseEvent*e)override{
-  if(!automationMode||e->button()!=Qt::LeftButton||!clips)return;int i=hit(e->position().toPoint());if(i<0)return;
+  if(regionMode||!automationMode||e->button()!=Qt::LeftButton||!clips)return;int i=hit(e->position().toPoint());if(i<0)return;
   auto&c=(*clips)[size_t(i)];QRect r=clipRect(c);if(r.width()<30||e->position().y()<r.top()+27)return;
   double t=c.trim+std::clamp(timeFor(e->position().x())-c.start,0.,c.duration());
   double db=std::round((gainAt(r,e->position().y())-c.gain)*10)/10.;if(c.automation.size()>=128&&pointAt(c,r,e->position())<0)return;
   selected=i;if(selectClip)selectClip(i);dragIndex=-1;if(beginEdit)beginEdit();insertGainPoint(c,t,db);if(endEdit)endEdit();update();
  }
+ void wheelEvent(QWheelEvent*e)override{int delta=e->angleDelta().y();if(!delta)delta=e->pixelDelta().y();if(e->modifiers()&Qt::ShiftModifier){if(panBy)panBy(-delta);}else if(delta&&zoomBy)zoomBy(delta>0?1:-1);e->accept();}
  void contextMenuEvent(QContextMenuEvent*e)override{
-  if(!clips)return;int i=hit(e->pos());if(i<0)return;setFocus();selected=i;if(selectClip)selectClip(i);update();if(contextClip)contextClip(i,std::clamp(timeFor(e->pos().x()),0.,double(LIMIT)),e->globalPos());
+  if(!clips)return;int i=hit(e->pos());if(i<0)return;setFocus();if(rangeClip!=i)clearRange();selected=i;if(selectClip)selectClip(i);update();if(contextClip)contextClip(i,std::clamp(timeFor(e->pos().x()),0.,double(LIMIT)),e->globalPos());
  }
  void paintEvent(QPaintEvent*event)override{
   QPainter p(this);p.fillRect(rect(),QColor("#161a23"));if(!clips)return;
   const double end=span();const int h=trackHeight();double pixels=double(std::max(1,width()-107))/end;
-  double step=1;for(double x:{.1,.2,.5,1.,2.,5.,10.,15.,30.})if(x*pixels>=55){step=x;break;}else step=30;
-  for(double t=0;t<=end+.0001;t+=step){int x=xFor(t);p.setPen(QColor("#343846"));p.drawLine(x,28,x,height());p.setPen(QColor("#afb1bf"));p.drawText(x+3,19,QString::number(t,'f',step<1?1:0)+"s");}
+  double step=1;for(double x:{.01,.02,.05,.1,.2,.5,1.,2.,5.,10.,15.,30.})if(x*pixels>=55){step=x;break;}else step=30;
+  for(double t=0;t<=end+.0001;t+=step){int x=xFor(t);p.setPen(QColor("#343846"));p.drawLine(x,28,x,height());p.setPen(QColor("#afb1bf"));p.drawText(x+3,19,QString::number(t,'f',step<.1?2:step<1?1:0)+"s");}
   QStringList names={"VOZ","TRILHA","EFEITOS"};QColor colors[]={QColor("#a381ff"),QColor("#58a9df"),QColor("#e5ae62")};
   for(int k=0;k<3;k++){int y=32+k*h;p.fillRect(0,y,90,h-4,QColor("#242733"));p.setPen(colors[k]);p.drawText(10,y+24,names[k]);p.setPen(QColor("#777b8e"));p.drawText(10,y+44,"L / R");p.setPen(QColor("#333541"));p.drawLine(95,y+h-1,width(),y+h-1);}
-  for(int idx=0;idx<int(clips->size());idx++){const auto&c=(*clips)[size_t(idx)];QRect r=clipRect(c);if(!r.intersects(event->rect()))continue;QColor col=colors[c.track],fill=col;fill.setAlpha(idx==selected?65:27);p.fillRect(r,fill);p.setPen(QPen(col,idx==selected?2:1));p.drawRect(r.adjusted(0,0,-1,-1));p.save();p.setClipRect(r.adjusted(1,1,-1,-1));
+  for(int idx=0;idx<int(clips->size());idx++){const auto&c=(*clips)[size_t(idx)];QRect r=clipRect(c);if(!r.intersects(event->rect()))continue;QColor col=colors[c.track],fill=col;fill.setAlpha(idx==selected?65:27);QLinearGradient bg(r.topLeft(),r.bottomLeft());QColor lower=fill;lower.setAlpha(idx==selected?25:12);bg.setColorAt(0,fill);bg.setColorAt(1,lower);p.fillRect(r,bg);p.setPen(QPen(col,idx==selected?2:1));p.drawRect(r.adjusted(0,0,-1,-1));p.save();p.setClipRect(r.adjusted(1,1,-1,-1));
    p.drawText(r.x()+7,r.y()+13,p.fontMetrics().elidedText(QFileInfo(c.path).completeBaseName(),Qt::ElideRight,std::max(1,r.width()-14)));
    int top=r.y()+28,waveH=std::max(6,r.bottom()-top-5),lanes=c.channels==2?2:1,lh=waveH/lanes,total=int(c.pcm.size()/c.channels),cw=r.width(),first=std::max(0,event->rect().left()-r.x()),last=std::min(cw,event->rect().right()-r.x()+1);
    const auto&pcm=c.pcm;
@@ -377,14 +410,14 @@ public:
     int cy=top+lh*ch+lh/2;p.setPen(QColor("#56596b"));p.drawLine(r.left(),cy,r.right(),cy);p.setPen(col);
     const double dur=c.duration();const float gain=adjustedWave?amp(c.gain):1.f;
     for(int i=first;i<last;i++){
-     int a=int((c.trim+dur*i/cw)*c.rate),b=std::min(total,int((c.trim+dur*(i+1)/cw)*c.rate)+1);float peak=0;
-     for(int j=std::max(0,a);j<b;j+=std::max(1,(b-a)/64)){
-      double t=double(j)/c.rate-c.trim;
-      float env=adjustedWave?float(clipEnvelope(c,t,std::max(0.,dur-1./RATE))):1.f;
-      float actual=adjustedWave&&!c.automation.isEmpty()?clipGainAt(c,double(j)/c.rate):gain;
-      peak=std::max(peak,std::abs(pcm[j*c.channels+ch])*actual*env);
-     }
-     int dy=int(std::min(1.f,peak)*std::max(2,lh/2-3));p.setPen(peak>1.f?QColor("#ff7777"):col);p.drawLine(r.x()+i,cy-dy,r.x()+i,cy+dy);
+     int a=int((c.trim+dur*i/cw)*c.rate),b=std::min(total,std::max(a+1,int((c.trim+dur*(i+1)/cw)*c.rate)));
+     WavePeak value=rawPeak(c,a,b,ch);
+     double t=dur*(i+.5)/cw;
+     float env=adjustedWave?float(clipEnvelope(c,t,std::max(0.,dur-1./RATE))):1.f;
+     float actual=adjustedWave&&!c.automation.isEmpty()?clipGainAt(c,c.trim+t):gain;
+     float low=value.low*actual*env,high=value.high*actual*env;int scale=std::max(2,lh/2-3);
+     p.setPen(low< -1.f||high>1.f?QColor("#ff7777"):col);
+     p.drawLine(r.x()+i,cy-int(std::clamp(high,0.f,1.f)*scale),r.x()+i,cy-int(std::clamp(low,-1.f,0.f)*scale));
     }
    }
    if(cw>30){
@@ -401,7 +434,9 @@ public:
     }else{p.drawLine(QPointF(r.left()+7,gy),QPointF(r.right()-7,gy));p.drawEllipse(QPointF(r.center().x(),gy),3.5,3.5);}
     if(cw>95){p.setPen(QColor("#b2f0d6"));p.drawText(r.left()+10,int(gy)-4,QString("%1 dB").arg(c.gain,0,'f',1));}
     if(idx==selected){p.fillRect(r.left(),r.center().y()-8,4,16,Qt::white);p.fillRect(r.right()-3,r.center().y()-8,4,16,Qt::white);}
-   }p.restore();
+   }
+   if(hasRange()&&rangeClip==idx){int a=xFor(rangeStart),b=xFor(rangeEnd);QRect area(a,r.top()+1,std::max(1,b-a),r.height()-2);p.fillRect(area,QColor(240,190,82,66));p.setPen(QPen(QColor("#ffd17a"),1.5));p.drawLine(a,r.top(),a,r.bottom());p.drawLine(b,r.top(),b,r.bottom());}
+   p.restore();
   }
   p.setPen(QPen(QColor("#f1edf9"),1));int x=xFor(pos);p.drawLine(x,25,x,height());QPolygon marker;marker<<QPoint(x-6,22)<<QPoint(x+6,22)<<QPoint(x,32);p.setBrush(QColor("#f1edf9"));p.drawPolygon(marker);
  }
@@ -875,15 +910,17 @@ class Studio:public QMainWindow{
   if(event->type()==QEvent::KeyPress&&editorPage&&editorPage->isVisible()&&!busy&&!QApplication::activeModalWidget()){
    auto*w=QApplication::focusWidget();auto*k=static_cast<QKeyEvent*>(event);
    if(w&&(w==editorPage||editorPage->isAncestorOf(w))&&!qobject_cast<QLineEdit*>(w)&&!qobject_cast<QPlainTextEdit*>(w)&&!qobject_cast<QTextEdit*>(w)&&!qobject_cast<QAbstractSpinBox*>(w)&&!qobject_cast<QComboBox*>(w)&&k->modifiers()==Qt::NoModifier){
-    if(k->key()==Qt::Key_Space||k->key()==Qt::Key_T){if(!k->isAutoRepeat()){if(k->key()==Qt::Key_Space)toggleEditorPlayback();else splitClip();}return true;}
+    if(k->key()==Qt::Key_Space||k->key()==Qt::Key_T||k->key()==Qt::Key_Delete||k->key()==Qt::Key_Escape){if(!k->isAutoRepeat()){if(k->key()==Qt::Key_Space)toggleEditorPlayback();else if(k->key()==Qt::Key_T)splitClip();else if(k->key()==Qt::Key_Delete)deleteClip();else timeline->clearRange();}return true;}
+    if(k->key()==Qt::Key_Up||k->key()==Qt::Key_Down){changeZoom(k->key()==Qt::Key_Up?1:-1);return true;}
+    if(k->key()==Qt::Key_Left||k->key()==Qt::Key_Right){navigateCursor(k->key()==Qt::Key_Right?.1:-.1);return true;}
    }
   }return QMainWindow::eventFilter(watched,event);
  }
  void clipMenu(int i,double at,QPoint global){
   if(i<0||i>=int(clips.size()))return;QMenu menu;
-  auto*split=menu.addAction("Dividir no cursor (T)");auto*splitHere=menu.addAction("Dividir neste ponto");auto*duplicate=menu.addAction("Duplicar");menu.addSeparator();auto*resetFade=menu.addAction("Zerar fades");auto*resetGain=menu.addAction("Restaurar ganho (0 dB)");auto*removePoint=menu.addAction("Remover ponto de automação mais próximo");auto*clearPoints=menu.addAction("Limpar automação de volume");removePoint->setEnabled(!clips[size_t(i)].automation.isEmpty());clearPoints->setEnabled(!clips[size_t(i)].automation.isEmpty());menu.addSeparator();auto*remove=menu.addAction("Excluir clipe");
+  auto*split=menu.addAction("Dividir no cursor (T)");auto*splitHere=menu.addAction("Dividir neste ponto");auto*duplicate=menu.addAction("Duplicar");menu.addSeparator();auto*resetFade=menu.addAction("Zerar fades");auto*resetGain=menu.addAction("Restaurar ganho (0 dB)");auto*removePoint=menu.addAction("Remover ponto de automação mais próximo");auto*clearPoints=menu.addAction("Limpar automação de volume");removePoint->setEnabled(!clips[size_t(i)].automation.isEmpty());clearPoints->setEnabled(!clips[size_t(i)].automation.isEmpty());menu.addSeparator();auto*removeRegion=menu.addAction("Excluir seleção e juntar (Delete)");auto*leaveGap=menu.addAction("Excluir seleção mantendo espaço");removeRegion->setEnabled(timeline->hasRange());leaveGap->setEnabled(timeline->hasRange());auto*remove=menu.addAction("Excluir clipe inteiro");
   auto*action=menu.exec(global);if(!action)return;
-  if(action==split)splitClip();else if(action==splitHere){timeline->pos=at;updateCursor(at);splitClip();}else if(action==duplicate)duplicateClip();else if(action==remove)deleteClip();else if(action==resetFade||action==resetGain||action==removePoint||action==clearPoints){
+  if(action==split)splitClip();else if(action==splitHere){timeline->pos=at;updateCursor(at);splitClip();}else if(action==duplicate)duplicateClip();else if(action==removeRegion)deleteRegion(true);else if(action==leaveGap)deleteRegion(false);else if(action==remove)deleteWholeClip();else if(action==resetFade||action==resetGain||action==removePoint||action==clearPoints){
    rememberEdit();auto&c=clips[size_t(i)];if(action==resetFade)c.fadeIn=c.fadeOut=0;else if(action==resetGain)c.gain=0;else if(action==clearPoints)c.automation.clear();
    else{double t=c.trim+at-c.start;int best=-1;double dist=1e9;for(int j=0;j<c.automation.size();j++){double d=std::abs(c.automation.at(j).time-t);if(d<dist){dist=d;best=j;}}if(best>=0)c.automation.removeAt(best);}
    refresh();
@@ -896,10 +933,20 @@ class Studio:public QMainWindow{
  void restoreEdit(bool redo){auto&src=redo?redoStack:undoStack;auto&dst=redo?undoStack:redoStack;if(src.empty())return;player.stop();dst.push_back({clips,settings()});auto snapshot=std::move(src.back());src.pop_back();clips=std::move(snapshot.clips);applyFx(snapshot.fx);timeline->selected=-1;refresh();updateUndo();msg(redo?"Alteração refeita.":"Alteração desfeita.");}
  int selectedClip()const{int i=table->currentRow();return i>=0&&i<int(clips.size())?i:-1;}
  void selectEditorClip(int i){if(i>=0&&i<int(clips.size()))table->selectRow(i);else{table->clearSelection();table->setCurrentCell(-1,-1);}timeline->selected=i;timeline->update();}
- void deleteClip(){int i=selectedClip();if(i<0)return;rememberEdit();clips.erase(clips.begin()+i);refresh();selectEditorClip(-1);}
+ void deleteWholeClip(){int i=selectedClip();if(i<0)return;rememberEdit();clips.erase(clips.begin()+i);refresh();selectEditorClip(-1);}
+ void deleteRegion(bool closeGap){
+  if(!timeline->hasRange())return;int i=timeline->rangeClip;double from=timeline->rangeStart,to=timeline->rangeEnd;
+  auto parts=removeClipRegion(clips[size_t(i)],from,to,closeGap);rememberEdit();clips.erase(clips.begin()+i);clips.insert(clips.begin()+i,parts.begin(),parts.end());refresh();selectEditorClip(parts.empty()?-1:i);timeline->pos=from;updateCursor(from);timeline->update();saveCurrent();msg(QString("Trecho de %1 s removido. Outras pistas preservadas.").arg(to-from,0,'f',3));
+ }
+ void deleteClip(){if(timeline->hasRange())deleteRegion(true);else deleteWholeClip();}
+ QLabel* selectionInfo=nullptr;
+ void showSelectionInfo(){if(selectionInfo)selectionInfo->setText(timeline->hasRange()?QString("Seleção: %1 – %2 s | %3 s").arg(timeline->rangeStart,0,'f',3).arg(timeline->rangeEnd,0,'f',3).arg(timeline->rangeEnd-timeline->rangeStart,0,'f',3):QString("Sem seleção de trecho"));}
+ void navigateCursor(double delta){double t=std::clamp(timeline->pos+delta,0.,std::min(timeline->span(),double(LIMIT)));timeline->pos=t;updateCursor(t);timeline->update();if(player.playbackState()==QMediaPlayer::PlayingState)player.setPosition(qint64(t*1000));centerCursor(); }
+ void centerCursor(){if(timelineScroll)timelineScroll->horizontalScrollBar()->setValue(timeline->xFor(timeline->pos)-timelineScroll->viewport()->width()/2);}
+ void changeZoom(int delta){if(zoomSlider)zoomSlider->setValue(std::clamp(zoomSlider->value()+delta,zoomSlider->minimum(),zoomSlider->maximum()));}
  void duplicateClip(){int i=selectedClip();if(i<0)return;Clip c=clips[size_t(i)];c.start+=c.duration();if(c.start+c.duration()>LIMIT){msg("A cópia excede o limite de 180 segundos.");return;}rememberEdit();clips.push_back(std::move(c));refresh();selectEditorClip(int(clips.size())-1);}
  void splitClip(){int i=selectedClip();if(i<0)return;auto&c=clips[size_t(i)];double cut=timeline->pos-c.start,len=c.duration();if(cut<=.02||cut>=len-.02){msg("Posicione o cursor dentro do áudio selecionado.");return;}rememberEdit();Clip right=c;right.start+=cut;right.trim+=cut;right.length=len-cut;right.fadeIn=0;c.length=cut;c.fadeOut=0;c.fadeIn=std::min(c.fadeIn,cut);right.fadeOut=std::min(right.fadeOut,right.length);clips.insert(clips.begin()+i+1,std::move(right));refresh();selectEditorClip(i+1);}
- void updateZoom(){if(!timelineScroll||!zoomSlider)return;timeline->setMinimumWidth(std::max(640,timelineScroll->viewport()->width())*zoomSlider->value());timeline->update();}
+ void updateZoom(){if(!timelineScroll||!zoomSlider)return;int base=std::max(640,timelineScroll->viewport()->width());int w=std::min(100000,int(base*std::pow(1.32,zoomSlider->value()-1)));timeline->setMinimumWidth(w);timeline->resize(w,timeline->height());timeline->update();centerCursor();QTimer::singleShot(0,this,[this]{centerCursor();});}
  void updateCursor(double seconds){if(mixOverview)mixOverview->setCursorTime(seconds);if(editTime)editTime->setText(QString("%1:%2.%3").arg(int(seconds)/60,2,10,QChar('0')).arg(int(seconds)%60,2,10,QChar('0')).arg(int(seconds*1000)%1000,3,10,QChar('0')));}
 
  QAudioOutput auditionOutput;
@@ -1181,7 +1228,7 @@ class Studio:public QMainWindow{
  QDoubleSpinBox*spin(QFormLayout*l,QString title,double min,double max,double val){auto*s=new QDoubleSpinBox;s->setRange(min,max);s->setValue(val);l->addRow(title,s);return s;}
  Fx settings(){return {threshold->value(),ratio->value(),body->value(),air->value(),makeup->value(),enabled->isChecked(),duck->isChecked(),master->isChecked(),hp->value(),attackMs->value(),releaseMs->value(),knee->value(),deess->value(),saturation->value(),ceiling->value(),duckDb->value(),limiter->isChecked()};}
  void msg(QString s){statusBar()->showMessage(s,10000);}
- void refresh(){invalidateMixOverview();updating=true;table->setRowCount(int(clips.size()));for(int i=0;i<int(clips.size());i++){auto&c=clips[size_t(i)];QStringList vals={QStringList{"Voz","Trilha","Efeitos"}[c.track],QFileInfo(c.path).completeBaseName(),QString::number(c.start,'f',3),QString::number(c.trim,'f',3),QString::number(c.length,'f',3),QString::number(c.gain,'f',1),QString::number(c.fadeIn,'f',3),QString::number(c.fadeOut,'f',3)};for(int k=0;k<8;k++){auto*item=new QTableWidgetItem(vals[k]);if(k<2)item->setFlags(item->flags()&~Qt::ItemIsEditable);table->setItem(i,k,item);}}updating=false;timeline->selected=selectedClip();timeline->update();}
+ void refresh(){invalidateMixOverview();if(timeline)timeline->clearRange();updating=true;table->setRowCount(int(clips.size()));for(int i=0;i<int(clips.size());i++){auto&c=clips[size_t(i)];QStringList vals={QStringList{"Voz","Trilha","Efeitos"}[c.track],QFileInfo(c.path).completeBaseName(),QString::number(c.start,'f',3),QString::number(c.trim,'f',3),QString::number(c.length,'f',3),QString::number(c.gain,'f',1),QString::number(c.fadeIn,'f',3),QString::number(c.fadeOut,'f',3)};for(int k=0;k<8;k++){auto*item=new QTableWidgetItem(vals[k]);if(k<2)item->setFlags(item->flags()&~Qt::ItemIsEditable);table->setItem(i,k,item);}}updating=false;timeline->selected=selectedClip();timeline->update();}
  void importAudio(int track){bool recorded=false;for(auto&path:QFileDialog::getOpenFileNames(this,"Importar áudio",{},"Áudio (*.wav *.mp3 *.flac *.ogg *.m4a *.aac);;Todos os arquivos (*)")){Clip c;QString error;if(!loadImportedAudio(path,c,error)){QMessageBox::warning(this,"Importação",error);continue;}c.track=track;c.gain=track==0?0:track==1?-14:-8;if(track==0)for(auto&a:clips)if(a.track==0)c.start=std::max(c.start,a.start+a.duration());if(c.start+c.duration()>LIMIT){msg("Limite de 180 segundos.");continue;}if(!recorded){rememberEdit();recorded=true;}clips.push_back(std::move(c));}refresh();}
  void play(bool voiceOnly=false,bool dry=false,bool fromCursor=false){
   double requested=fromCursor?timeline->pos:0.;stopAudition();stopKeepCursor();player.setSource(QUrl());pendingSeek=qint64(requested*1000);timeline->pos=requested;updateCursor(requested);Fx fx=settings();if(dry){fx.active=false;fx.duck=false;fx.master=false;fx.limiter=false;}else if(voiceOnly){fx.master=false;}
@@ -1218,9 +1265,9 @@ public:
   QJsonArray bad{QJsonObject{{"op","ratio"},{"target","all"},{"value",0}}};
   return !prepareAIPlan(bad,next,fx,changes,error);
  }
- Studio(){setWindowTitle("Catarina Spot Studio AI | Nativo 0.13a");resize(1200,830);player.setAudioOutput(&out);out.setVolume(.8);
+ Studio(){setWindowTitle("Catarina Spot Studio AI | Nativo 0.14");resize(1200,830);player.setAudioOutput(&out);out.setVolume(.8);
  auto*root=new QWidget;setCentralWidget(root);auto*shell=new QVBoxLayout(root);shell->setContentsMargins(16,10,16,8);shell->setSpacing(8);
- auto*h=new QHBoxLayout;shell->addLayout(h);auto*brand=new QLabel("◉  CATARINA  /  SPOT STUDIO AI");brand->setStyleSheet("font-size:20px;font-weight:bold;color:#c8adff;");h->addWidget(brand);h->addStretch();auto*version=muted("ESTÚDIO DE PRODUÇÃO  •  R13a");h->addWidget(version);
+ auto*h=new QHBoxLayout;shell->addLayout(h);auto*brand=new QLabel("◉  CATARINA  /  SPOT STUDIO AI");brand->setStyleSheet("font-size:20px;font-weight:bold;color:#c8adff;");h->addWidget(brand);h->addStretch();auto*version=muted("ESTÚDIO DE PRODUÇÃO  •  R14");h->addWidget(version);
  auto*gear=smallButton(h,"⚙",[this]{apiDialog->show();apiDialog->raise();apiDialog->activateWindow();});gear->setToolTip("Configurações do estúdio");gear->setAccessibleName("Configurações do estúdio");gear->setFixedSize(36,32);gear->setStyleSheet("QPushButton{background:#252733;color:#aaa9b6;font-size:18px;padding:0;} QPushButton:hover{background:#353745;color:#fff;}");
  pages=new QStackedWidget;shell->addWidget(pages,1);makeHome();workPage=new QWidget;auto*l=new QVBoxLayout(workPage);l->setContentsMargins(18,8,18,8);l->setSpacing(12);pages->addWidget(workPage);
  auto*projectBar=new QHBoxLayout;l->addLayout(projectBar);smallButton(projectBar,"‹ Projetos",[this]{goHome();});name=new QLineEdit("Novo comercial");name->setMaximumWidth(440);projectBar->addWidget(name,1);projectStatus=new QComboBox;projectStatus->addItems(phases);projectBar->addWidget(projectStatus);projectBar->addStretch();smallButton(projectBar,"Salvar",[this]{save();});
@@ -1273,15 +1320,15 @@ public:
  auto*trailNext=new QHBoxLayout;tl->addLayout(trailNext);smallButton(trailNext,"‹ Voz",[this]{tabs->setCurrentIndex(1);});trailNext->addStretch();smallButton(trailNext,"Próxima etapa: Resultado  ›",[this]{tabs->setCurrentIndex(3);});tabs->addTab(t,"Trilha");
  auto*m=new QWidget;editorPage=m;auto*ml=new QVBoxLayout(m);ml->setContentsMargins(12,8,12,8);ml->setSpacing(8);ml->addWidget(heading("Editor multipista"));
  auto*tools=new QHBoxLayout;ml->addLayout(tools);smallButton(tools,"+ Voz",[this]{importAudio(0);});smallButton(tools,"+ Trilha",[this]{importAudio(1);});smallButton(tools,"+ Efeito",[this]{importAudio(2);});undoButton=smallButton(tools,"↶ Desfazer",[this]{restoreEdit(false);});redoButton=smallButton(tools,"↷ Refazer",[this]{restoreEdit(true);});smallButton(tools,"✂ Dividir (T)",[this]{splitClip();});smallButton(tools,"Duplicar",[this]{duplicateClip();});smallButton(tools,"Excluir",[this]{deleteClip();});tools->addStretch();smallButton(tools,"✦ Assistente IA",[this]{assistantEdit();});updateUndo();
- auto*viewTools=new QHBoxLayout;ml->addLayout(viewTools);editTime=heading("00:00.000",17);viewTools->addWidget(editTime);viewTools->addStretch();auto*snapBox=new QCheckBox("Encaixe 0,05 s");snapBox->setChecked(true);viewTools->addWidget(snapBox);viewTools->addWidget(muted("Zoom"));zoomSlider=new QSlider(Qt::Horizontal);zoomSlider->setRange(1,8);zoomSlider->setValue(1);zoomSlider->setMaximumWidth(160);viewTools->addWidget(zoomSlider);
- timeline=new Timeline;timeline->clips=&clips;timelineScroll=new QScrollArea;timelineScroll->setWidgetResizable(true);timelineScroll->setWidget(timeline);timelineScroll->setMinimumHeight(350);timelineScroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAsNeeded);ml->addWidget(timelineScroll,5);
+ auto*viewTools=new QHBoxLayout;ml->addLayout(viewTools);editTime=heading("00:00.000",17);viewTools->addWidget(editTime);selectionInfo=muted("Sem seleção de trecho");viewTools->addWidget(selectionInfo);viewTools->addStretch();auto*rangeBox=new QCheckBox("Selecionar trecho");viewTools->addWidget(rangeBox);connect(rangeBox,&QCheckBox::toggled,this,[this](bool v){timeline->regionMode=v;timeline->clearRange();});auto*snapBox=new QCheckBox("Encaixe 0,05 s");snapBox->setChecked(true);viewTools->addWidget(snapBox);viewTools->addWidget(muted("Zoom"));zoomSlider=new QSlider(Qt::Horizontal);zoomSlider->setRange(1,17);zoomSlider->setValue(1);zoomSlider->setMaximumWidth(160);viewTools->addWidget(zoomSlider);
+ timeline=new Timeline;timeline->clips=&clips;timeline->rangeChanged=[this]{showSelectionInfo();};timeline->zoomBy=[this](int d){changeZoom(d);};timeline->panBy=[this](int d){if(timelineScroll)timelineScroll->horizontalScrollBar()->setValue(timelineScroll->horizontalScrollBar()->value()+d);};timelineScroll=new QScrollArea;timelineScroll->setWidgetResizable(true);timelineScroll->setWidget(timeline);timelineScroll->setMinimumHeight(350);timelineScroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAsNeeded);ml->addWidget(timelineScroll,5);
  auto*waveOptions=new QHBoxLayout;ml->addLayout(waveOptions);auto*waveMode=new QCheckBox("Onda com ganho e fades");waveMode->setChecked(true);waveOptions->addWidget(waveMode);auto*autoMode=new QCheckBox("Automação de volume");waveOptions->addWidget(autoMode);connect(autoMode,&QCheckBox::toggled,this,[this](bool v){timeline->automationMode=v;timeline->update();});waveOptions->addStretch();smallButton(waveOptions,"Reduzir pausas",[this]{compactSelectedVoice();});smallButton(waveOptions,"Final musical",[this]{finishMusic();});smallButton(waveOptions,"Comparar voz A/B",[this]{compareVoiceWave();});smallButton(waveOptions,"Atualizar onda final",[this]{renderOverview();});connect(waveMode,&QCheckBox::toggled,this,[this](bool v){timeline->adjustedWave=v;timeline->update();});
  mixOverview=new MixOverview;ml->addWidget(mixOverview);mixOverview->seek=[this](double t){timeline->pos=t;updateCursor(t);timeline->update();if(player.playbackState()==QMediaPlayer::PlayingState)player.setPosition(qint64(t*1000));};
  ml->addWidget(muted("Onda do clipe: ganho e fades antes dos efeitos. Vermelho: pico visual acima de 0 dBFS. Onda final: mixagem renderizada com processamento."));
 
  table=new QTableWidget(0,8);table->setHorizontalHeaderLabels({"Pista","Arquivo","Início (s)","Recorte (s)","Duração (s)","Ganho (dB)","Fade in (s)","Fade out (s)"});table->horizontalHeader()->setSectionResizeMode(QHeaderView::Stretch);table->setSelectionBehavior(QAbstractItemView::SelectRows);table->setSelectionMode(QAbstractItemView::SingleSelection);table->setMinimumHeight(90);table->setMaximumHeight(135);ml->addWidget(table,1);auto*showDetails=new QCheckBox("Ajustes numéricos dos clipes");showDetails->setChecked(false);table->hide();ml->addWidget(showDetails);connect(showDetails,&QCheckBox::toggled,table,&QWidget::setVisible);
  timeline->selectClip=[this](int i){selectEditorClip(i);};timeline->contextClip=[this](int i,double at,QPoint global){clipMenu(i,at,global);};timeline->beginEdit=[this]{rememberEdit();};timeline->endEdit=[this]{refresh();};timeline->seek=[this](double pos){updateCursor(pos);if(player.playbackState()==QMediaPlayer::PlayingState)player.setPosition(qint64(pos*1000));};
- connect(table,&QTableWidget::currentCellChanged,this,[this](int i,int,int,int){if(!updating){timeline->selected=i;timeline->update();}});
+ connect(table,&QTableWidget::currentCellChanged,this,[this](int i,int,int,int){if(!updating){if(timeline->rangeClip!=i)timeline->clearRange();timeline->selected=i;timeline->update();}});
  connect(snapBox,&QCheckBox::toggled,this,[this](bool x){timeline->snap=x;});connect(zoomSlider,&QSlider::valueChanged,this,[this](int){updateZoom();});
  connect(table,&QTableWidget::cellChanged,this,[this](int i,int k){
   if(updating||i<0||i>=int(clips.size())||k<2)return;bool ok=false;double x=table->item(i,k)->text().toDouble(&ok);const auto&c=clips[size_t(i)];Clip next=c;
@@ -1289,8 +1336,8 @@ public:
    if(next.start>=0&&next.trim>=0&&next.trim<double(next.pcm.size()/next.channels)/next.rate&&next.length>0&&next.start+next.duration()<=LIMIT&&next.gain>=-60&&next.gain<=24&&next.fadeIn>=0&&next.fadeOut>=0&&next.fadeIn<=LIMIT&&next.fadeOut<=LIMIT){rememberEdit();clips[size_t(i)]=std::move(next);}else msg("Valor inválido.");
   }refresh();
  });
- auto*undoKey=new QShortcut(QKeySequence::Undo,timeline);undoKey->setContext(Qt::WidgetShortcut);connect(undoKey,&QShortcut::activated,this,[this]{restoreEdit(false);});auto*redoKey=new QShortcut(QKeySequence::Redo,timeline);redoKey->setContext(Qt::WidgetShortcut);connect(redoKey,&QShortcut::activated,this,[this]{restoreEdit(true);});auto*delKey=new QShortcut(QKeySequence(Qt::Key_Delete),timeline);delKey->setContext(Qt::WidgetShortcut);connect(delKey,&QShortcut::activated,this,[this]{deleteClip();});
- ml->addWidget(muted("Espaço: play/stop • T: dividir no cursor • Arraste a régua para mover o cursor • Pontos lilás: fades • Linha verde: ganho (modo automação: duplo clique cria ponto) • Bordas: recorte • Botão direito: edição."));
+ auto*undoKey=new QShortcut(QKeySequence::Undo,timeline);undoKey->setContext(Qt::WidgetShortcut);connect(undoKey,&QShortcut::activated,this,[this]{restoreEdit(false);});auto*redoKey=new QShortcut(QKeySequence::Redo,timeline);redoKey->setContext(Qt::WidgetShortcut);connect(redoKey,&QShortcut::activated,this,[this]{restoreEdit(true);});
+ ml->addWidget(muted("Espaço: play/stop • T: dividir • Roda ou ↑/↓: zoom no cursor • ←/→: cursor • Shift+arrastar: selecionar • Delete: remover trecho ou clipe • Arraste a régua para mover o cursor • Pontos lilás: fades • Linha verde: ganho (modo automação: duplo clique cria ponto) • Bordas: recorte • Botão direito: edição."));
  makeProcessor();
  QVBoxLayout* procSummaryLayout;auto*procSummaryPanel=panel(procSummaryLayout);auto*procHeader=new QHBoxLayout;procSummaryLayout->addLayout(procHeader);procHeader->addWidget(heading("Voice Processor Pro",16));procHeader->addStretch();smallButton(procHeader,"Abrir processador",[this]{processorDialog->show();processorDialog->raise();processorDialog->activateWindow();});processorSummary=muted("");procSummaryLayout->addWidget(processorSummary);ml->addWidget(procSummaryPanel);updateProcessorGraph();
  auto*bar=new QHBoxLayout;ml->addLayout(bar);btn(bar,"▶ Do início",[this]{play();});btn(bar,"▶ / ■ Espaço",[this]{toggleEditorPlayback();});btn(bar,"Parar",[this]{stopKeepCursor();});btn(bar,"Auto Mix & Master",[this]{autoProducer();});btn(bar,"Exportar voz",[this]{exportMaster(true);});btn(bar,"Master & Export",[this]{exportMaster(false);});tabs->addTab(m,"04  Resultado / Editor");apiPage();qApp->installEventFilter(this);
@@ -1302,6 +1349,10 @@ public:
 int main(int argc,char**argv){
  QApplication app(argc,argv);
  if(app.arguments().contains("--self-test")){if(!Studio::selfTestProducer())return 7;
+  Clip region;region.rate=RATE;region.channels=1;region.length=3;region.start=2;region.pcm.resize(RATE*3);region.pcm[100]=-.8f;region.pcm[101]=.7f;buildPeakCache(region);
+  auto peak=rawPeak(region,64,192,0);if(std::abs(peak.low+.8f)>1e-6||std::abs(peak.high-.7f)>1e-6)return 16;
+  auto joined=removeClipRegion(region,2.5,3.5,true),gap=removeClipRegion(region,2.5,3.5,false);
+  if(joined.size()!=2||gap.size()!=2||std::abs(joined[1].start-2.5)>1e-6||std::abs(joined[1].trim-1.5)>1e-6||std::abs(gap[1].start-3.5)>1e-6||!removeClipRegion(region,2,5,true).empty())return 17;
   Clip autom;autom.rate=RATE;autom.channels=1;autom.length=2;autom.pcm.resize(RATE*2);std::fill(autom.pcm.begin(),autom.pcm.end(),.1f);
   if(!insertGainPoint(autom,1.,6.)||std::abs(automationDb(autom,.5)-3)>1e-6||std::abs(automationDb(autom,1.5)-3)>1e-6)return 12;
   Fx autoDry;autoDry.active=autoDry.duck=autoDry.master=autoDry.limiter=false;auto autoSamples=mix(std::vector<Clip>{autom},autoDry,true);
