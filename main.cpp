@@ -4,6 +4,7 @@
 #include <QNetworkRequest>
 #include <QNetworkReply>
 #include <QSettings>
+#include <QRegularExpression>
 #include <QUuid>
 #include <QCryptographicHash>
 #include <QProcess>
@@ -854,6 +855,10 @@ class Studio:public QMainWindow{
  QLabel* replicationStatus=nullptr;
  QJsonArray replicatedVoices;
  QString replicaSamplePath;
+ QPlainTextEdit* replicaScript=nullptr;
+ QLineEdit* replicaStyle=nullptr;
+ QString replicaProjectKey;
+ QString currentGoogleFingerprint()const{return QString::fromLatin1(QCryptographicHash::hash(googleKey->text().trimmed().toUtf8(),QCryptographicHash::Sha256).toHex());}
  static bool validVoiceId(const QString& id){return QRegularExpression("^voice_[A-Za-z0-9_-]+$").match(id).hasMatch();}
  void refreshReplicas(){
   if(!replicationTable)return;replicationTable->setRowCount(0);
@@ -863,7 +868,7 @@ class Studio:public QMainWindow{
  void syncReplicas(){
   request("https://generativelanguage.googleapis.com/v1beta/voices?type=replicated&page_size=200",googleKey->text(),true,{},[this](QByteArray data){
    auto o=QJsonDocument::fromJson(data).object();if(!o.value("voices").isArray()&&!o.contains("voices")&&!o.isEmpty()&&o.contains("error")){apiError("Resposta de vozes inválida.");return;}
-   replicatedVoices=o.value("voices").toArray();refreshReplicas();refreshVoiceCards();
+   replicatedVoices=o.value("voices").toArray();replicaProjectKey=currentGoogleFingerprint();refreshReplicas();refreshVoiceCards();
    replicationStatus->setText(QString("%1 voz(es) retornada(s) pelo projeto Google.").arg(replicationTable->rowCount()));
   },true);
  }
@@ -883,14 +888,21 @@ class Studio:public QMainWindow{
   request("https://generativelanguage.googleapis.com/v1beta/voices",googleKey->text(),true,QJsonObject{{"store",true},{"voice",voice}},[this,name](QByteArray bytes){
    auto o=QJsonDocument::fromJson(bytes).object();QString id=o.value("id").toString();if(!validVoiceId(id)){apiError("O Google não retornou um identificador de voz válido.");return;}
    if(o.value("display_name").toString().isEmpty())o["display_name"]=name;
-   replicatedVoices.prepend(o);refreshReplicas();refreshVoiceCards();replicationReference->clear();replicationConsent->clear();replicationAuthorized->setChecked(false);replicationStatus->setText("Voz criada e armazenada no projeto Google: "+id);
+   replicaProjectKey=currentGoogleFingerprint();replicatedVoices.prepend(o);refreshReplicas();refreshVoiceCards();replicationReference->clear();replicationConsent->clear();replicationAuthorized->setChecked(false);replicationStatus->setText("Voz criada e armazenada no projeto Google: "+id);
   });
  }
  void previewReplica(){
   QString id=replicaId();if(id.isEmpty())return;QString dir=voiceStorage();if(!QDir().mkpath(dir))return;
   if(QMessageBox::question(this,"Pré-escuta","Gerar uma demonstração com a API Google? Pode consumir créditos.")!=QMessageBox::Yes)return;
   QString path=dir+"/replica_"+QUuid::createUuid().toString(QUuid::WithoutBraces)+".wav";
-  synthesize("Olá! Esta é uma demonstração da minha voz no Catarina Spot Studio.",id,"Português brasileiro, locução natural e clara.",path,[this,path](double){replicaSamplePath=path;audition(path,"Demonstração da voz replicada");replicationStatus->setText("Demonstração gerada. Ouça ou pare no painel.");});
+  QString script=replicaScript->toPlainText().trimmed();if(script.isEmpty()){apiError("Informe o texto para gerar a locução.");return;}
+  synthesize(script,id,replicaStyle->text().trimmed(),path,[this,path](double){replicaSamplePath=path;audition(path,"Demonstração da voz replicada");replicationStatus->setText("Locução gerada. Ouça ou exporte o WAV.");});
+ }
+ void exportReplica(){
+  if(replicaSamplePath.isEmpty()||!QFileInfo::exists(replicaSamplePath)){msg("Gere uma locução primeiro.");return;}
+  QString path=QFileDialog::getSaveFileName(replicationDialog,"Exportar locução replicada","locucao.wav","WAV (*.wav)");if(path.isEmpty())return;if(!path.endsWith(".wav",Qt::CaseInsensitive))path+=".wav";
+  if(!copyAtomic(replicaSamplePath,path)){apiError("Não foi possível exportar a locução.");return;}
+  replicationStatus->setText("Locução salva: "+path);
  }
  void useReplica(){
   QString id=replicaId();if(id.isEmpty())return;if(!projectActive){replicationStatus->setText("Crie ou abra um comercial para usar esta voz.");return;}
@@ -898,7 +910,7 @@ class Studio:public QMainWindow{
  }
  void showReplication(){
   if(!replicationDialog){
-   replicationDialog=new QDialog(this);replicationDialog->setWindowTitle("Catarina Voice Replication");replicationDialog->resize(960,620);
+   replicationDialog=new QDialog(this);replicationDialog->setWindowTitle("Catarina Voice Replication");replicationDialog->resize(1000,660);
    auto*l=new QVBoxLayout(replicationDialog);l->setContentsMargins(18,14,18,14);l->setSpacing(8);l->addWidget(heading("VOICE REPLICATION",23));l->addWidget(muted("Google Gemini • vozes próprias autorizadas • referência e consentimento do mesmo locutor adulto"));
    auto*cols=new QHBoxLayout;l->addLayout(cols,1);QVBoxLayout*left;cols->addWidget(panel(left),1);left->addWidget(heading("Cadastrar locutor",16));
    replicationName=new QLineEdit;replicationName->setPlaceholderText("Nome do locutor");left->addWidget(replicationName);
@@ -910,12 +922,14 @@ class Studio:public QMainWindow{
    replicationAuthorized=new QCheckBox("O locutor é adulto e autorizou a replicação.");left->addWidget(replicationAuthorized);
    btn(left,"Criar voz replicada",[this]{createReplica();});left->addStretch();
    QVBoxLayout*right;cols->addWidget(panel(right),1);right->addWidget(heading("Minhas vozes no Google",16));right->addWidget(muted("A lista pertence ao projeto da chave Google configurada. A replicação exige plano pago e acesso ao recurso."));
-   replicationTable=new QTableWidget(0,3);replicationTable->setHorizontalHeaderLabels({"Locutor","ID","Validade"});replicationTable->horizontalHeader()->setSectionResizeMode(0,QHeaderView::Stretch);replicationTable->horizontalHeader()->setSectionResizeMode(1,QHeaderView::Interactive);replicationTable->horizontalHeader()->setSectionResizeMode(2,QHeaderView::ResizeToContents);replicationTable->setSelectionBehavior(QAbstractItemView::SelectRows);replicationTable->setSelectionMode(QAbstractItemView::SingleSelection);replicationTable->setEditTriggers(QAbstractItemView::NoEditTriggers);right->addWidget(replicationTable,1);
-   auto*actions=new QHBoxLayout;right->addLayout(actions);smallButton(actions,"Atualizar",[this]{syncReplicas();});smallButton(actions,"▶ Demonstrar",[this]{previewReplica();});smallButton(actions,"Usar no comercial",[this]{useReplica();});
+   replicationTable=new QTableWidget(0,3);replicationTable->setHorizontalHeaderLabels({"Locutor","ID","Validade"});replicationTable->horizontalHeader()->setSectionResizeMode(0,QHeaderView::Stretch);replicationTable->horizontalHeader()->setSectionResizeMode(1,QHeaderView::Interactive);replicationTable->horizontalHeader()->setSectionResizeMode(2,QHeaderView::ResizeToContents);replicationTable->setSelectionBehavior(QAbstractItemView::SelectRows);replicationTable->setSelectionMode(QAbstractItemView::SingleSelection);replicationTable->setEditTriggers(QAbstractItemView::NoEditTriggers);right->addWidget(replicationTable,2);
+   right->addWidget(muted("Texto de teste ou locução independente"));replicaScript=new QPlainTextEdit("Olá! Esta é uma demonstração da minha voz no Catarina Spot Studio.");replicaScript->setMinimumHeight(60);replicaScript->setMaximumHeight(90);right->addWidget(replicaScript);
+   replicaStyle=new QLineEdit("Português brasileiro, locução natural e clara.");replicaStyle->setPlaceholderText("Direção de locução");right->addWidget(replicaStyle);
+   auto*actions=new QHBoxLayout;right->addLayout(actions);smallButton(actions,"Atualizar",[this]{syncReplicas();});smallButton(actions,"▶ Gerar voz",[this]{previewReplica();});smallButton(actions,"Usar no comercial",[this]{useReplica();});
    replicationStatus=muted("Atualize para carregar as vozes do seu projeto.");l->addWidget(replicationStatus);
-   auto*bottom=new QHBoxLayout;l->addLayout(bottom);smallButton(bottom,"■ Parar áudio",[this]{stopAudition();});bottom->addStretch();smallButton(bottom,"Fechar",[this]{stopAudition();replicationDialog->hide();});
+   auto*bottom=new QHBoxLayout;l->addLayout(bottom);smallButton(bottom,"■ Parar áudio",[this]{stopAudition();});smallButton(bottom,"Exportar WAV",[this]{exportReplica();});bottom->addStretch();smallButton(bottom,"Fechar",[this]{stopAudition();replicationDialog->hide();});
   }
-  replicationDialog->show();replicationDialog->raise();replicationDialog->activateWindow();
+  replicationDialog->show();replicationDialog->raise();replicationDialog->activateWindow();if(!busy&&!googleKey->text().trimmed().isEmpty()&&replicaProjectKey!=currentGoogleFingerprint())syncReplicas();
  }
 
  QTableWidget* libraryTable=nullptr;
@@ -1286,7 +1300,7 @@ class Studio:public QMainWindow{
   googleKey=new QLineEdit(savedCredential("google","GEMINI_API_KEY"));googleKey->setEchoMode(QLineEdit::Password);
   QString saved=cfg.value("textModel","gpt-6.2-astra").toString();if(saved=="gpt-4.1-mini"||saved.trimmed().isEmpty())saved="gpt-6.2-astra";
   textModel=new QLineEdit(saved);ttsModel=new QLineEdit(cfg.value("ttsModel","gemini-3.8-flash-tts").toString());
-  f->addRow("OpenAI API Key",openKey);f->addRow("Modelo de texto",textModel);f->addRow("Google API Key",googleKey);f->addRow("Modelo Gemini TTS",ttsModel);
+  f->addRow("OpenAI API Key",openKey);f->addRow("Modelo de texto",textModel);f->addRow("Google API Key",googleKey);connect(googleKey,&QLineEdit::textChanged,this,[this]{replicatedVoices=QJsonArray();replicaProjectKey.clear();refreshReplicas();refreshVoiceCards();});f->addRow("Modelo Gemini TTS",ttsModel);
   auto*choices=new QHBoxLayout;l->addLayout(choices);
   btn(choices,"GPT-6.2 Astra • Premium",[this]{textModel->setText("gpt-6.2-astra");});
   btn(choices,"GPT-6.2 Sol • Alternativo",[this]{textModel->setText("gpt-6.2-sol");});
@@ -1361,7 +1375,7 @@ public:
  auto*voiceColumns=new QHBoxLayout;vl->addLayout(voiceColumns,1);voiceColumns->setSpacing(8);auto*voiceBody=new QWidget;auto*vb=new QVBoxLayout(voiceBody);vb->setContentsMargins(0,0,0,0);vb->setSpacing(6);voiceColumns->addWidget(voiceBody,2);auto*voiceRight=new QWidget;auto*vr=new QVBoxLayout(voiceRight);vr->setContentsMargins(0,0,0,0);vr->setSpacing(6);voiceColumns->addWidget(voiceRight,2);
  QVBoxLayout* cat;vb->addWidget(panel(cat),1);auto*filters=new QHBoxLayout;cat->addLayout(filters);voiceSearch=new QLineEdit;voiceSearch->setPlaceholderText("Buscar voz ou locutor…");filters->addWidget(voiceSearch,2);voiceFilter=new QComboBox;voiceFilter->addItems({"Todas","Favoritos","Meus perfis","Replicadas"});filters->addWidget(voiceFilter);filters->addStretch();smallButton(filters,"+ Perfil",[this]{createVoiceProfile();});smallButton(filters,"Replicar",[this]{showReplication();});
  selectedVoice=muted("");cat->addWidget(selectedVoice);
- auto*catalog=new QWidget;voiceCards=new QGridLayout(catalog);voiceCards->setContentsMargins(0,3,0,3);voiceCards->setSpacing(6);auto*catalogScroll=new QScrollArea;catalogScroll->setWidgetResizable(true);catalogScroll->setFrameShape(QFrame::NoFrame);catalogScroll->setWidget(catalog);cat->addWidget(catalogScroll,1);
+ auto*catalog=new QWidget;voiceCards=new QGridLayout(catalog);voiceCards->setContentsMargins(0,3,0,3);voiceCards->setSpacing(6);auto*catalogScroll=new QScrollArea;catalogScroll->setMinimumHeight(0);catalogScroll->setSizePolicy(QSizePolicy::Expanding,QSizePolicy::Expanding);catalogScroll->setWidgetResizable(true);catalogScroll->setFrameShape(QFrame::NoFrame);catalogScroll->setWidget(catalog);cat->addWidget(catalogScroll,1);
  QVBoxLayout* interp;vr->addWidget(panel(interp));interp->addWidget(heading("Interpretação e acabamento",16));auto*form=new QFormLayout;interp->addLayout(form);
  ttsVoice=new QComboBox;ttsVoice->setEditable(true);ttsVoice->addItems(studioVoices);form->addRow("Voz Gemini / ID",ttsVoice);
  preset=new QComboBox;preset->addItems({"Comercial Premium","Locutor FM","Super Promocional","Voz Natural","Carro de Som","Institucional"});form->addRow("Processamento",preset);
