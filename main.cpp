@@ -28,6 +28,18 @@
 #include <functional>
 #include <vector>
 constexpr int RATE=48000, LIMIT=180;
+static bool studioLight=true;
+static const QHash<QString,QString>& themeColors(){static const QHash<QString,QString> c{{"#171922","#ffffff"},{"#353745","#e1e0e9"},{"#a2a3b4","#5e6173"},{"#666879","#9a9baa"},{"#a98aff","#5838cf"},{"#161a23","#ffffff"},{"#343846","#e1e2e9"},{"#afb1bf","#56596b"},{"#a381ff","#5938d2"},{"#58a9df","#237db4"},{"#e5ae62","#ae680d"},{"#242733","#f0f1f5"},{"#777b8e","#676a7a"},{"#333541","#d8dae4"},{"#56596b","#aeb2c3"},{"#ff7777","#d52b47"},{"#d9baff","#7440c9"},{"#79e0b8","#138460"},{"#b2f0d6","#146c54"},{"#ffd17a","#b27815"},{"#f1edf9","#30215f"},{"#171a24","#f8f8fb"},{"#424552","#d7d9e3"},{"#9da0b3","#626575"},{"#373b4a","#dedfe7"},{"#535769","#a1a4b2"},{"#a891f6","#6545cf"},{"#d4cce9","#4a3a72"},{"#eeedf6","#202133"},{"#a0a1b1","#5d6071"},{"#7154e5","#5633cc"},{"#393056","#e9e3fd"},{"#252733","#f0eff5"},{"#aaaaba","#55586a"},{"#393b48","#dcdde6"},{"#9777f1","#6b48e2"},{"#a6a4c1","#55586c"},{"#b49aff","#5d38cb"},{"#f0b971","#9b600c"},{"#74cfa3","#167c58"},{"#c4a8ff","#5634c5"},{"#c8adff","#4d2dbb"},{"#aaa9b6","#505368"},{"#65519a","#c6b9ed"},{"#191b23","#ffffff"}};return c;}
+static QColor studioColor(const char* s){QString key=QString::fromLatin1(s);return QColor(studioLight?themeColors().value(key,key):key);}
+static QString studioCss(QString css){
+ if(!studioLight)return css;
+ static const QRegularExpression re("#[0-9a-fA-F]{6}\\b");
+ QString result;int at=0;auto it=re.globalMatch(css);
+ while(it.hasNext()){auto m=it.next();result+=css.mid(at,m.capturedStart()-at)+themeColors().value(m.captured(),m.captured());at=m.capturedEnd();}
+ return result+css.mid(at);
+}
+static void studioStyle(QWidget* w,QString css){w->setStyleSheet(studioCss(css));}
+
 struct GainPoint {double time=0,db=0;};
 struct WavePeak {float low=0,high=0;};
 struct Clip {
@@ -277,13 +289,13 @@ static std::vector<float> mix(const std::vector<Clip>&clips,Fx fx,bool onlyVoice
 class DynamicsGraph:public QWidget{
 public: Fx fx;explicit DynamicsGraph(QWidget*p=nullptr):QWidget(p){setMinimumHeight(170);}
  void paintEvent(QPaintEvent*)override{
-  QPainter painter(this);painter.setRenderHint(QPainter::Antialiasing);painter.fillRect(rect(),QColor("#171922"));
+  QPainter painter(this);painter.setRenderHint(QPainter::Antialiasing);painter.fillRect(rect(),studioColor("#171922"));
   QRectF r(42,12,std::max(1,width()-57),std::max(1,height()-40));auto point=[&](double x,double y){return QPointF(r.left()+(x+60)/60*r.width(),r.bottom()-(y+60)/60*r.height());};
   painter.setFont(QFont("Segoe UI",8));
-  for(int i=-60;i<=0;i+=15){painter.setPen(QColor("#353745"));painter.drawLine(point(i,-60),point(i,0));painter.drawLine(point(-60,i),point(0,i));painter.setPen(QColor("#a2a3b4"));painter.drawText(QRectF(point(i,-60).x()-17,r.bottom()+4,34,16),Qt::AlignCenter,QString::number(i));painter.drawText(QRectF(0,point(-60,i).y()-8,36,16),Qt::AlignRight|Qt::AlignVCenter,QString::number(i));}
-  painter.setPen(QPen(QColor("#666879"),1,Qt::DashLine));painter.drawLine(point(-60,-60),point(0,0));
+  for(int i=-60;i<=0;i+=15){painter.setPen(studioColor("#353745"));painter.drawLine(point(i,-60),point(i,0));painter.drawLine(point(-60,i),point(0,i));painter.setPen(studioColor("#a2a3b4"));painter.drawText(QRectF(point(i,-60).x()-17,r.bottom()+4,34,16),Qt::AlignCenter,QString::number(i));painter.drawText(QRectF(0,point(-60,i).y()-8,36,16),Qt::AlignRight|Qt::AlignVCenter,QString::number(i));}
+  painter.setPen(QPen(studioColor("#666879"),1,Qt::DashLine));painter.drawLine(point(-60,-60),point(0,0));
   QPainterPath path;for(int i=0;i<=240;i++){double x=-60+i*.25,y=x-(fx.active?compressorReduction(x,fx):0);if(i==0)path.moveTo(point(x,y));else path.lineTo(point(x,y));}
-  painter.setPen(QPen(QColor("#a98aff"),2.5));painter.drawPath(path);painter.setPen(QColor("#a2a3b4"));painter.drawText(QRectF(r.left(),height()-16,r.width(),14),Qt::AlignCenter,"Entrada dBFS • curva estática sem ganho de saída");
+  painter.setPen(QPen(studioColor("#a98aff"),2.5));painter.drawPath(path);painter.setPen(studioColor("#a2a3b4"));painter.drawText(QRectF(r.left(),height()-16,r.width(),14),Qt::AlignCenter,"Entrada dBFS • curva estática sem ganho de saída");
  }
 };
 class Timeline:public QWidget{
@@ -397,18 +409,18 @@ public:
   if(!clips)return;int i=hit(e->pos());if(i<0)return;setFocus();if(rangeClip!=i)clearRange();selected=i;if(selectClip)selectClip(i);update();if(contextClip)contextClip(i,std::clamp(timeFor(e->pos().x()),0.,double(LIMIT)),e->globalPos());
  }
  void paintEvent(QPaintEvent*event)override{
-  QPainter p(this);p.fillRect(rect(),QColor("#161a23"));if(!clips)return;
+  QPainter p(this);p.fillRect(rect(),studioColor("#161a23"));if(!clips)return;
   const double end=span();const int h=trackHeight();double pixels=double(std::max(1,width()-107))/end;
   double step=1;for(double x:{.01,.02,.05,.1,.2,.5,1.,2.,5.,10.,15.,30.})if(x*pixels>=55){step=x;break;}else step=30;
-  for(double t=0;t<=end+.0001;t+=step){int x=xFor(t);p.setPen(QColor("#343846"));p.drawLine(x,28,x,height());p.setPen(QColor("#afb1bf"));p.drawText(x+3,19,QString::number(t,'f',step<.1?2:step<1?1:0)+"s");}
-  QStringList names={"VOZ","TRILHA","EFEITOS"};QColor colors[]={QColor("#a381ff"),QColor("#58a9df"),QColor("#e5ae62")};
-  for(int k=0;k<3;k++){int y=32+k*h;p.fillRect(0,y,90,h-4,QColor("#242733"));p.setPen(colors[k]);p.drawText(10,y+24,names[k]);p.setPen(QColor("#777b8e"));p.drawText(10,y+44,"L / R");p.setPen(QColor("#333541"));p.drawLine(95,y+h-1,width(),y+h-1);}
-  for(int idx=0;idx<int(clips->size());idx++){const auto&c=(*clips)[size_t(idx)];QRect r=clipRect(c);if(!r.intersects(event->rect()))continue;QColor col=colors[c.track],fill=col;fill.setAlpha(idx==selected?65:27);QLinearGradient bg(r.topLeft(),r.bottomLeft());QColor lower=fill;lower.setAlpha(idx==selected?25:12);bg.setColorAt(0,fill);bg.setColorAt(1,lower);p.fillRect(r,bg);p.setPen(QPen(col,idx==selected?2:1));p.drawRect(r.adjusted(0,0,-1,-1));p.save();p.setClipRect(r.adjusted(1,1,-1,-1));
+  for(double t=0;t<=end+.0001;t+=step){int x=xFor(t);p.setPen(studioColor("#343846"));p.drawLine(x,28,x,height());p.setPen(studioColor("#afb1bf"));p.drawText(x+3,19,QString::number(t,'f',step<.1?2:step<1?1:0)+"s");}
+  QStringList names={"VOZ","TRILHA","EFEITOS"};QColor colors[]={studioColor("#a381ff"),studioColor("#58a9df"),studioColor("#e5ae62")};
+  for(int k=0;k<3;k++){int y=32+k*h;p.fillRect(0,y,90,h-4,studioColor("#242733"));p.setPen(colors[k]);p.drawText(10,y+24,names[k]);p.setPen(studioColor("#777b8e"));p.drawText(10,y+44,"L / R");p.setPen(studioColor("#333541"));p.drawLine(95,y+h-1,width(),y+h-1);}
+  for(int idx=0;idx<int(clips->size());idx++){const auto&c=(*clips)[size_t(idx)];QRect r=clipRect(c);if(!r.intersects(event->rect()))continue;QColor col=colors[c.track],fill=col;fill.setAlpha(studioLight?(idx==selected?35:16):(idx==selected?65:27));QLinearGradient bg(r.topLeft(),r.bottomLeft());QColor lower=fill;lower.setAlpha(studioLight?(idx==selected?17:6):(idx==selected?25:12));bg.setColorAt(0,fill);bg.setColorAt(1,lower);p.fillRect(r,bg);p.setPen(QPen(col,idx==selected?2:1));p.drawRect(r.adjusted(0,0,-1,-1));p.save();p.setClipRect(r.adjusted(1,1,-1,-1));
    p.drawText(r.x()+7,r.y()+13,p.fontMetrics().elidedText(QFileInfo(c.path).completeBaseName(),Qt::ElideRight,std::max(1,r.width()-14)));
    int top=r.y()+28,waveH=std::max(6,r.bottom()-top-5),lanes=c.channels==2?2:1,lh=waveH/lanes,total=int(c.pcm.size()/c.channels),cw=r.width(),first=std::max(0,event->rect().left()-r.x()),last=std::min(cw,event->rect().right()-r.x()+1);
    const auto&pcm=c.pcm;
    for(int ch=0;ch<lanes;ch++){
-    int cy=top+lh*ch+lh/2;p.setPen(QColor("#56596b"));p.drawLine(r.left(),cy,r.right(),cy);p.setPen(col);
+    int cy=top+lh*ch+lh/2;p.setPen(studioColor("#56596b"));p.drawLine(r.left(),cy,r.right(),cy);p.setPen(col);
     const double dur=c.duration();const float gain=adjustedWave?amp(c.gain):1.f;
     for(int i=first;i<last;i++){
      int a=int((c.trim+dur*i/cw)*c.rate),b=std::min(total,std::max(a+1,int((c.trim+dur*(i+1)/cw)*c.rate)));
@@ -417,29 +429,29 @@ public:
      float env=adjustedWave?float(clipEnvelope(c,t,std::max(0.,dur-1./RATE))):1.f;
      float actual=adjustedWave&&!c.automation.isEmpty()?clipGainAt(c,c.trim+t):gain;
      float low=value.low*actual*env,high=value.high*actual*env;int scale=std::max(2,lh/2-3);
-     p.setPen(low< -1.f||high>1.f?QColor("#ff7777"):col);
+     p.setPen(low< -1.f||high>1.f?studioColor("#ff7777"):col);
      p.drawLine(r.x()+i,cy-int(std::clamp(high,0.f,1.f)*scale),r.x()+i,cy-int(std::clamp(low,-1.f,0.f)*scale));
     }
    }
    if(cw>30){
     auto fi=fadePoint(c,r,false),fo=fadePoint(c,r,true);
-    p.setRenderHint(QPainter::Antialiasing);p.setPen(QPen(QColor("#d9baff"),1.2));p.setBrush(QColor("#d9baff"));
+    p.setRenderHint(QPainter::Antialiasing);p.setPen(QPen(studioColor("#d9baff"),1.2));p.setBrush(studioColor("#d9baff"));
     if(c.fadeIn>0)p.drawLine(QPointF(r.left(),r.bottom()-3),fi);if(c.fadeOut>0)p.drawLine(fo,QPointF(r.right(),r.bottom()-3));
     p.drawEllipse(fi,4,4);p.drawEllipse(fo,4,4);
-    double gy=gainY(r,c.gain);p.setPen(QPen(QColor("#79e0b8"),1.6));p.setBrush(QColor("#79e0b8"));
+    double gy=gainY(r,c.gain);p.setPen(QPen(studioColor("#79e0b8"),1.6));p.setBrush(studioColor("#79e0b8"));
     if(automationMode){
      QPainterPath curve;curve.moveTo(r.left(),gainY(r,c.gain+automationDb(c,c.trim)));
      for(const auto& pt:c.automation)if(pt.time>=c.trim&&pt.time<=c.trim+c.duration())curve.lineTo(automationPoint(c,r,pt));
      curve.lineTo(r.right(),gainY(r,c.gain+automationDb(c,c.trim+c.duration())));p.drawPath(curve);
      for(const auto& pt:c.automation)if(pt.time>=c.trim&&pt.time<=c.trim+c.duration())p.drawEllipse(automationPoint(c,r,pt),4,4);
     }else{p.drawLine(QPointF(r.left()+7,gy),QPointF(r.right()-7,gy));p.drawEllipse(QPointF(r.center().x(),gy),3.5,3.5);}
-    if(cw>95){p.setPen(QColor("#b2f0d6"));p.drawText(r.left()+10,int(gy)-4,QString("%1 dB").arg(c.gain,0,'f',1));}
-    if(idx==selected){p.fillRect(r.left(),r.center().y()-8,4,16,Qt::white);p.fillRect(r.right()-3,r.center().y()-8,4,16,Qt::white);}
+    if(cw>95){p.setPen(studioColor("#b2f0d6"));p.drawText(r.left()+10,int(gy)-4,QString("%1 dB").arg(c.gain,0,'f',1));}
+    if(idx==selected){p.fillRect(r.left(),r.center().y()-8,4,16,studioLight?QColor("#4d2dbb"):QColor(Qt::white));p.fillRect(r.right()-3,r.center().y()-8,4,16,studioLight?QColor("#4d2dbb"):QColor(Qt::white));}
    }
-   if(hasRange()&&rangeClip==idx){int a=xFor(rangeStart),b=xFor(rangeEnd);QRect area(a,r.top()+1,std::max(1,b-a),r.height()-2);p.fillRect(area,QColor(240,190,82,66));p.setPen(QPen(QColor("#ffd17a"),1.5));p.drawLine(a,r.top(),a,r.bottom());p.drawLine(b,r.top(),b,r.bottom());}
+   if(hasRange()&&rangeClip==idx){int a=xFor(rangeStart),b=xFor(rangeEnd);QRect area(a,r.top()+1,std::max(1,b-a),r.height()-2);p.fillRect(area,QColor(240,190,82,66));p.setPen(QPen(studioColor("#ffd17a"),1.5));p.drawLine(a,r.top(),a,r.bottom());p.drawLine(b,r.top(),b,r.bottom());}
    p.restore();
   }
-  p.setPen(QPen(QColor("#f1edf9"),1));int x=xFor(pos);p.drawLine(x,25,x,height());QPolygon marker;marker<<QPoint(x-6,22)<<QPoint(x+6,22)<<QPoint(x,32);p.setBrush(QColor("#f1edf9"));p.drawPolygon(marker);
+  p.setPen(QPen(studioColor("#f1edf9"),1));int x=xFor(pos);p.drawLine(x,25,x,height());QPolygon marker;marker<<QPoint(x-6,22)<<QPoint(x+6,22)<<QPoint(x,32);p.setBrush(studioColor("#f1edf9"));p.drawPolygon(marker);
  }
 };
 class MixOverview:public QWidget{
@@ -459,12 +471,12 @@ public:
  void setCursorTime(double t){cursor=t;update();}
  void mousePressEvent(QMouseEvent*e)override{if(e->button()==Qt::LeftButton&&duration>0&&!stale&&seek){seek(std::clamp(e->position().x()/std::max(1,width()),0.,1.)*duration);}}
  void paintEvent(QPaintEvent*)override{
-  QPainter p(this);p.fillRect(rect(),QColor("#171a24"));p.setPen(QColor("#424552"));p.drawRect(rect().adjusted(0,0,-1,-1));int y=height()/2;
-  if(values.empty()){p.setPen(QColor("#9da0b3"));p.drawText(rect(),Qt::AlignCenter,"Onda final • renderize a mixagem para visualizar");return;}
-  p.setPen(QColor("#373b4a"));p.drawLine(0,y,width(),y);
-  for(int x=0;x<width();x++){size_t a=size_t(x)*values.size()/std::max(1,width()),b=std::min(values.size(),std::max(a+1,size_t(x+1)*values.size()/std::max(1,width())));float lo=0,hi=0;for(size_t i=a;i<b;i++){lo=std::min(lo,values[i].low);hi=std::max(hi,values[i].high);}p.setPen(stale?QColor("#535769"):(lo< -1||hi>1)?QColor("#ff7777"):QColor("#a891f6"));p.drawLine(x,y-int(std::clamp(hi,0.f,1.f)*(y-6)),x,y-int(std::clamp(lo,-1.f,0.f)*(y-6)));}
-  if(stale){p.fillRect(rect(),QColor(15,17,24,125));p.setPen(QColor("#d4cce9"));p.drawText(rect(),Qt::AlignCenter,"Mixagem alterada • atualize a onda final");}
-  else{int x=int(std::clamp(cursor/std::max(.001,duration),0.,1.)*std::max(1,width()-1));p.setPen(QColor("#fff"));p.drawLine(x,0,x,height());}
+  QPainter p(this);p.fillRect(rect(),studioColor("#171a24"));p.setPen(studioColor("#424552"));p.drawRect(rect().adjusted(0,0,-1,-1));int y=height()/2;
+  if(values.empty()){p.setPen(studioColor("#9da0b3"));p.drawText(rect(),Qt::AlignCenter,"Onda final • renderize a mixagem para visualizar");return;}
+  p.setPen(studioColor("#373b4a"));p.drawLine(0,y,width(),y);
+  for(int x=0;x<width();x++){size_t a=size_t(x)*values.size()/std::max(1,width()),b=std::min(values.size(),std::max(a+1,size_t(x+1)*values.size()/std::max(1,width())));float lo=0,hi=0;for(size_t i=a;i<b;i++){lo=std::min(lo,values[i].low);hi=std::max(hi,values[i].high);}p.setPen(stale?studioColor("#535769"):(lo< -1||hi>1)?studioColor("#ff7777"):studioColor("#a891f6"));p.drawLine(x,y-int(std::clamp(hi,0.f,1.f)*(y-6)),x,y-int(std::clamp(lo,-1.f,0.f)*(y-6)));}
+  if(stale){p.fillRect(rect(),studioLight?QColor(255,255,255,160):QColor(15,17,24,125));p.setPen(studioColor("#d4cce9"));p.drawText(rect(),Qt::AlignCenter,"Mixagem alterada • atualize a onda final");}
+  else{int x=int(std::clamp(cursor/std::max(.001,duration),0.,1.)*std::max(1,width()-1));p.setPen(studioLight?QColor("#30215f"):QColor("#fff"));p.drawLine(x,0,x,height());}
  }
 };
 class Studio:public QMainWindow{
@@ -1100,7 +1112,7 @@ class Studio:public QMainWindow{
    QString key=id.isEmpty()?voice:id;bool fav=favorites.contains(key);
    if(filter==1&&!fav)return;if(filter==2&&id.isEmpty()&&!validVoiceId(voice))return;if(filter==3&&!validVoiceId(voice))return;
    if(!(title+" "+voice+" "+desc).contains(search,Qt::CaseInsensitive))return;
-   auto*w=new QWidget;w->setObjectName("voiceCard");auto*vl=new QVBoxLayout(w);vl->setContentsMargins(9,7,9,7);vl->setSpacing(4);
+   auto*w=new QWidget;w->setObjectName("voiceCard");auto*vl=new QVBoxLayout(w);vl->setContentsMargins(5,3,5,3);vl->setSpacing(2);
    auto*top=new QHBoxLayout;vl->addLayout(top);auto*b=new QPushButton(title);b->setCheckable(true);b->setChecked(id.isEmpty()?profileId.isEmpty()&&ttsVoice->currentText()==voice:profileId==id);b->setObjectName("voiceChoice");b->setToolTip(title+" • "+voice);top->addWidget(b,1);connect(b,&QPushButton::clicked,this,[this,voice,id,delivery,presetIndex]{selectVoice(voice,id,delivery,presetIndex);});
    auto*star=smallButton(top,fav?"★":"☆",[this,key]{if(favorites.contains(key))favorites.removeAll(key);else favorites.append(key);saveVoicePreferences();refreshVoiceCards();});star->setObjectName("iconButton");star->setToolTip("Favorito");star->setFixedWidth(28);
    auto*bottom=new QHBoxLayout;vl->addLayout(bottom);auto*subtitle=muted(desc);subtitle->setWordWrap(false);bottom->addWidget(subtitle,1);
@@ -1130,11 +1142,11 @@ class Studio:public QMainWindow{
   takeCount->setText(QString("%1 locução(ões) gerada(s)").arg(takes.size()));
   if(takes.isEmpty())takeRows->addWidget(muted("As locuções geradas aparecerão aqui. Ouça e escolha a melhor versão antes de adicionar ao editor."));
   for(int i=0;i<takes.size();i++){
-   auto t=takes.at(i).toObject();QString path=t.value("path").toString(),title=t.value("title").toString();auto*w=new QWidget;w->setObjectName("voiceCard");auto*row=new QHBoxLayout(w);row->setContentsMargins(10,8,10,8);
+   auto t=takes.at(i).toObject();QString path=t.value("path").toString(),title=t.value("title").toString();auto*w=new QWidget;w->setObjectName("voiceCard");auto*row=new QHBoxLayout(w);row->setContentsMargins(7,4,7,4);row->setSpacing(4);
    auto*desc=new QVBoxLayout;row->addLayout(desc,1);desc->addWidget(heading(title,14));desc->addWidget(muted(QString("%1 s • %2").arg(t.value("seconds").toDouble(),0,'f',1).arg(t.value("date").toString())));
    smallButton(row,"▶ Ouvir",[this,path,title]{audition(path,title);});
    smallButton(row,"Salvar WAV",[this,path]{QString dest=QFileDialog::getSaveFileName(this,"Salvar voz original",QFileInfo(path).fileName(),"WAV (*.wav)");if(dest.isEmpty())return;if(!dest.endsWith(".wav",Qt::CaseInsensitive))dest+=".wav";QFile src(path);if(!src.open(QIODevice::ReadOnly)){msg("Voz original indisponível.");return;}QSaveFile f(dest);QByteArray b=src.readAll();msg(f.open(QIODevice::WriteOnly)&&f.write(b)==b.size()&&f.commit()?"Voz original exportada.":"Falha ao salvar voz.");});
-   smallButton(row,"Usar no editor",[this,path]{if(useTake(path,false))tabs->setCurrentIndex(2);});takeRows->addWidget(w);
+   smallButton(row,"Usar voz",[this,path]{if(useTake(path,false))tabs->setCurrentIndex(2);});takeRows->addWidget(w);
   }
  }
  bool useTake(QString path,bool autoMix){
@@ -1162,17 +1174,17 @@ class Studio:public QMainWindow{
  const QStringList phases={"Ideias","Em andamento","Revisão","Exportados"};
  QString projectsDir() const {return QStandardPaths::writableLocation(QStandardPaths::AppLocalDataLocation)+"/Projetos";}
  QLabel* heading(QString t,int px=19){
-  auto*q=new QLabel(t);q->setStyleSheet(QString("font-size:%1px;font-weight:600;color:#eeedf6;background:transparent;").arg(px));return q;
+  auto*q=new QLabel(t);studioStyle(q,QString("font-size:%1px;font-weight:600;color:#eeedf6;background:transparent;").arg(px));return q;
  }
- QLabel* muted(QString t){auto*q=new QLabel(t);q->setWordWrap(true);q->setStyleSheet("color:#a0a1b1;background:transparent;");return q;}
+ QLabel* muted(QString t){auto*q=new QLabel(t);q->setWordWrap(true);studioStyle(q,"color:#a0a1b1;background:transparent;");return q;}
  QWidget* panel(QVBoxLayout*& l){
   auto*w=new QWidget;w->setObjectName("panel");l=new QVBoxLayout(w);l->setContentsMargins(18,16,18,16);l->setSpacing(10);return w;
  }
  QPushButton* smallButton(QLayout*l,QString title,std::function<void()> fn){auto*b=btn(l,title,fn);b->setSizePolicy(QSizePolicy::Fixed,QSizePolicy::Fixed);return b;}
  void showWorkspace(){projectActive=true;pages->setCurrentWidget(workPage);}
  void updateSteps(int index){for(int i=0;i<4;i++)if(stepButtons[i]){
-  QString bg=i==index?"#7154e5":i<index?"#393056":"#252733";QString fg=i<=index?"#fff":"#aaaaba";
-  stepButtons[i]->setStyleSheet(QString("QPushButton{background:%1;color:%2;border:1px solid #393b48;border-radius:18px;padding:9px 15px;font-weight:600;} QPushButton:hover{border-color:#9777f1;}").arg(bg,fg));
+  QString bg=i==index?"#7154e5":i<index?"#393056":"#252733";QString fg=i==index?"#fff":i<index?(studioLight?"#5634c5":"#fff"):"#aaaaba";
+  studioStyle(stepButtons[i],QString("QPushButton{background:%1;color:%2;border:1px solid #393b48;border-radius:18px;padding:6px 15px;font-weight:600;} QPushButton:hover{border-color:#9777f1;}").arg(bg,fg));
  }}
  void populateBoard(){
   if(!searchProjects)return;for(auto*l:boardColumns)if(l){while(auto*item=l->takeAt(0)){if(auto*w=item->widget())w->deleteLater();delete item;}}
@@ -1186,7 +1198,7 @@ class Studio:public QMainWindow{
   }
   std::sort(entries.begin(),entries.end(),[](const Entry&a,const Entry&b){return a.updated>b.updated;});
   int counts[4]={};for(auto&e:entries){int i=phases.indexOf(e.phase);if(i<0)i=0;counts[i]++;
-   auto*card=new QPushButton;card->setObjectName("projectCard");card->setMinimumHeight(112);card->setSizePolicy(QSizePolicy::Expanding,QSizePolicy::Fixed);card->setCursor(Qt::PointingHandCursor);
+   auto*card=new QPushButton;card->setObjectName("projectCard");card->setMinimumHeight(88);card->setSizePolicy(QSizePolicy::Expanding,QSizePolicy::Fixed);card->setCursor(Qt::PointingHandCursor);
    card->setText(e.title+"\n"+QString::number(e.seconds)+" s  •  "+e.updated.toString("dd/MM/yyyy  HH:mm")+"\n"+(e.summary.isEmpty()?"Sem roteiro ainda":e.summary.simplified().left(68)+(e.summary.size()>68?"…":"")));
    card->setToolTip(e.title+"\n"+e.path);connect(card,&QPushButton::clicked,this,[this,path=e.path]{if(loadProject(path))showWorkspace();});boardColumns[i]->addWidget(card);
   }
@@ -1194,12 +1206,12 @@ class Studio:public QMainWindow{
   projectCount->setText(QString("%1 projeto(s)").arg(entries.size()));
  }
  void makeHome(){
-  homePage=new QWidget;auto*l=new QVBoxLayout(homePage);l->setContentsMargins(26,24,26,20);l->setSpacing(15);
+  homePage=new QWidget;auto*l=new QVBoxLayout(homePage);l->setContentsMargins(16,12,16,12);l->setSpacing(10);
   auto*top=new QHBoxLayout;l->addLayout(top);auto*labels=new QVBoxLayout;top->addLayout(labels,1);labels->addWidget(heading("Meus projetos",25));labels->addWidget(muted("Organize e acompanhe a produção dos seus comerciais."));
   smallButton(top,"+ Novo projeto",[this]{newProject();});smallButton(top,"Abrir arquivo",[this]{open();});
   auto*filters=new QHBoxLayout;l->addLayout(filters);searchProjects=new QLineEdit;searchProjects->setPlaceholderText("Buscar projetos…");searchProjects->setMaximumWidth(400);filters->addWidget(searchProjects);filters->addStretch();projectCount=muted("");filters->addWidget(projectCount);
   auto*board=new QHBoxLayout;l->addLayout(board,1);board->setSpacing(12);
-  for(int i=0;i<4;i++){auto*column=new QWidget;column->setObjectName("boardColumn");auto*cl=new QVBoxLayout(column);cl->setContentsMargins(12,12,12,12);cl->setSpacing(8);boardHeaders[i]=heading(phases[i],15);const QStringList accent={"#a6a4c1","#b49aff","#f0b971","#74cfa3"};boardHeaders[i]->setStyleSheet("color:"+accent[i]+";font-size:15px;font-weight:600;background:transparent;border-bottom:2px solid "+accent[i]+";padding:7px 2px;");cl->addWidget(boardHeaders[i]);
+  for(int i=0;i<4;i++){auto*column=new QWidget;column->setObjectName("boardColumn");auto*cl=new QVBoxLayout(column);cl->setContentsMargins(8,8,8,8);cl->setSpacing(6);boardHeaders[i]=heading(phases[i],15);const QStringList accent={"#a6a4c1","#b49aff","#f0b971","#74cfa3"};studioStyle(boardHeaders[i],"color:"+accent[i]+";font-size:15px;font-weight:600;background:transparent;border-bottom:2px solid "+accent[i]+";padding:7px 2px;");cl->addWidget(boardHeaders[i]);
    auto*scroll=new QScrollArea;scroll->setWidgetResizable(true);scroll->setFrameShape(QFrame::NoFrame);scroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);auto*inner=new QWidget;inner->setStyleSheet("background:transparent;");boardColumns[i]=new QVBoxLayout(inner);boardColumns[i]->setContentsMargins(0,0,0,0);boardColumns[i]->setSpacing(8);scroll->setWidget(inner);cl->addWidget(scroll,1);board->addWidget(column,1);}
   connect(searchProjects,&QLineEdit::textChanged,this,[this]{populateBoard();});
   pages->addWidget(homePage);
@@ -1294,7 +1306,7 @@ class Studio:public QMainWindow{
  void apiPage(){
   QSettings cfg("Catarina","SpotStudioAI");apiDialog=new QDialog(this);apiDialog->setWindowTitle("Configurações do estúdio");apiDialog->setMinimumWidth(570);apiDialog->setModal(false);
   auto*p=apiDialog;auto*l=new QVBoxLayout(p);l->setContentsMargins(24,24,24,24);l->setSpacing(14);
-  auto*heading=new QLabel("Integrações e inteligência artificial");heading->setStyleSheet("font-size:19px;font-weight:600;color:#c4a8ff;");l->addWidget(heading);
+  auto*heading=new QLabel("Integrações e inteligência artificial");studioStyle(heading,"font-size:19px;font-weight:600;color:#c4a8ff;");l->addWidget(heading);
   auto*f=new QFormLayout;l->addLayout(f);
   openKey=new QLineEdit(savedCredential("openai","OPENAI_API_KEY"));openKey->setEchoMode(QLineEdit::Password);
   googleKey=new QLineEdit(savedCredential("google","GEMINI_API_KEY"));googleKey->setEchoMode(QLineEdit::Password);
@@ -1316,6 +1328,18 @@ class Studio:public QMainWindow{
  void msg(QString s){statusBar()->showMessage(s,10000);}
  void refresh(){invalidateMixOverview();if(timeline)timeline->clearRange();updating=true;table->setRowCount(int(clips.size()));for(int i=0;i<int(clips.size());i++){auto&c=clips[size_t(i)];QStringList vals={QStringList{"Voz","Trilha","Efeitos"}[c.track],QFileInfo(c.path).completeBaseName(),QString::number(c.start,'f',3),QString::number(c.trim,'f',3),QString::number(c.length,'f',3),QString::number(c.gain,'f',1),QString::number(c.fadeIn,'f',3),QString::number(c.fadeOut,'f',3)};for(int k=0;k<8;k++){auto*item=new QTableWidgetItem(vals[k]);if(k<2)item->setFlags(item->flags()&~Qt::ItemIsEditable);table->setItem(i,k,item);}}updating=false;timeline->selected=selectedClip();timeline->update();}
  void importAudio(int track){bool recorded=false;for(auto&path:QFileDialog::getOpenFileNames(this,"Importar áudio",{},"Áudio (*.wav *.mp3 *.flac *.ogg *.m4a *.aac);;Todos os arquivos (*)")){Clip c;QString error;if(!loadImportedAudio(path,c,error)){QMessageBox::warning(this,"Importação",error);continue;}c.track=track;c.gain=track==0?0:track==1?-14:-8;if(track==0)for(auto&a:clips)if(a.track==0)c.start=std::max(c.start,a.start+a.duration());if(c.start+c.duration()>LIMIT){msg("Limite de 180 segundos.");continue;}if(!recorded){rememberEdit();recorded=true;}clips.push_back(std::move(c));}refresh();}
+ void quickResult(){
+  if(projectEnd(clips)<=0){msg("Insira voz ou trilha antes de visualizar o resultado.");return;}
+  QDialog d(this);d.setWindowTitle("Resultado do comercial");d.resize(670,300);auto*l=new QVBoxLayout(&d);l->setContentsMargins(20,18,20,18);l->setSpacing(12);
+  l->addWidget(heading("Resultado • "+name->text(),22));l->addWidget(muted(QString("Duração estimada: %1 s • estéreo • 48 kHz • processamento atual").arg(projectEnd(clips),0,'f',2)));
+  auto*transport=new QHBoxLayout;l->addLayout(transport);smallButton(transport,"▶ Ouvir spot",[this]{play();});smallButton(transport,"■ Parar",[this]{stopKeepCursor();});auto*seekBar=new QSlider(Qt::Horizontal);seekBar->setRange(0,0);transport->addWidget(seekBar,1);auto*time=muted("00:00");transport->addWidget(time);
+  connect(&player,&QMediaPlayer::durationChanged,&d,[seekBar](qint64 ms){seekBar->setRange(0,int(std::min<qint64>(ms,2147483647)));});
+  connect(&player,&QMediaPlayer::positionChanged,&d,[seekBar,time](qint64 ms){if(!seekBar->isSliderDown())seekBar->setValue(int(ms));time->setText(QString("%1:%2").arg(ms/60000,2,10,QChar('0')).arg((ms/1000)%60,2,10,QChar('0')));});
+  connect(seekBar,&QSlider::sliderMoved,&d,[this](int ms){player.setPosition(ms);});
+  l->addWidget(muted("Ouça a mixagem atual. Exporte diretamente ou abra o editor multipista para realizar ajustes precisos."));
+  l->addStretch();auto*row=new QHBoxLayout;l->addLayout(row);smallButton(row,"‹ Ajustar mixagem",[&]{d.done(3);});row->addStretch();smallButton(row,"Abrir editor",[&]{d.done(2);});smallButton(row,"Exportar comercial",[&]{d.done(1);});
+  int action=d.exec();stopKeepCursor();if(action==1)exportMaster(false);else if(action==2)tabs->setCurrentIndex(3);else if(action==3)tabs->setCurrentIndex(2);
+ }
  void play(bool voiceOnly=false,bool dry=false,bool fromCursor=false){
   double requested=fromCursor?timeline->pos:0.;stopAudition();stopKeepCursor();player.setSource(QUrl());pendingSeek=qint64(requested*1000);timeline->pos=requested;updateCursor(requested);Fx fx=settings();if(dry){fx.active=false;fx.duck=false;fx.master=false;fx.limiter=false;}else if(voiceOnly){fx.master=false;}
   RenderStats st;auto audio=mix(clips,fx,voiceOnly,&st);if(audio.empty()){pendingSeek=-1;msg("Importe áudio primeiro.");return;}
@@ -1351,27 +1375,27 @@ public:
   QJsonArray bad{QJsonObject{{"op","ratio"},{"target","all"},{"value",0}}};
   return !prepareAIPlan(bad,next,fx,changes,error);
  }
- Studio(){setWindowTitle("Catarina Spot Studio AI | Nativo 0.15");resize(1200,830);player.setAudioOutput(&out);out.setVolume(.8);
- auto*root=new QWidget;setCentralWidget(root);auto*shell=new QVBoxLayout(root);shell->setContentsMargins(16,10,16,8);shell->setSpacing(8);
- auto*h=new QHBoxLayout;shell->addLayout(h);auto*brand=new QLabel("◉  CATARINA  /  SPOT STUDIO AI");brand->setStyleSheet("font-size:20px;font-weight:bold;color:#c8adff;");h->addWidget(brand);h->addStretch();auto*version=muted("ESTÚDIO DE PRODUÇÃO  •  R15");h->addWidget(version);
- smallButton(h,"Voice Replication",[this]{showReplication();});auto*gear=smallButton(h,"⚙",[this]{apiDialog->show();apiDialog->raise();apiDialog->activateWindow();});gear->setToolTip("Configurações do estúdio");gear->setAccessibleName("Configurações do estúdio");gear->setFixedSize(36,32);gear->setStyleSheet("QPushButton{background:#252733;color:#aaa9b6;font-size:18px;padding:0;} QPushButton:hover{background:#353745;color:#fff;}");
+ Studio(){setWindowTitle("Catarina Spot Studio AI | Nativo 0.16");resize(1200,780);player.setAudioOutput(&out);out.setVolume(.8);
+ auto*root=new QWidget;setCentralWidget(root);auto*shell=new QVBoxLayout(root);shell->setContentsMargins(10,6,10,5);shell->setSpacing(5);
+ auto*h=new QHBoxLayout;shell->addLayout(h);auto*brand=new QLabel("◉  CATARINA  /  SPOT STUDIO");studioStyle(brand,"font-size:20px;font-weight:bold;color:#c8adff;");h->addWidget(brand);h->addStretch();auto*version=muted("ESTÚDIO DE PRODUÇÃO  •  R16");h->addWidget(version);
+ smallButton(h,"Voice Replication",[this]{showReplication();});smallButton(h,studioLight?"Tema escuro":"Tema claro",[this]{QSettings cfg("Catarina","SpotStudioAI");cfg.setValue("appearance/light",!studioLight);cfg.sync();QMessageBox::information(this,"Aparência","Tema salvo. Feche e reabra o programa para aplicar. Seus projetos serão preservados.");});auto*gear=smallButton(h,"⚙",[this]{apiDialog->show();apiDialog->raise();apiDialog->activateWindow();});gear->setToolTip("Configurações do estúdio");gear->setAccessibleName("Configurações do estúdio");gear->setFixedSize(36,32);studioStyle(gear,"QPushButton{background:#252733;color:#aaa9b6;font-size:18px;padding:0;} QPushButton:hover{background:#353745;color:#fff;}");
  pages=new QStackedWidget;shell->addWidget(pages,1);makeHome();workPage=new QWidget;auto*l=new QVBoxLayout(workPage);l->setContentsMargins(8,4,8,4);l->setSpacing(5);pages->addWidget(workPage);
  auto*projectBar=new QHBoxLayout;l->addLayout(projectBar);smallButton(projectBar,"‹ Projetos",[this]{goHome();});name=new QLineEdit("Novo comercial");name->setMaximumWidth(440);projectBar->addWidget(name,1);projectStatus=new QComboBox;projectStatus->addItems(phases);projectBar->addWidget(projectStatus);projectBar->addStretch();smallButton(projectBar,"Salvar",[this]{save();});
  auto*steps=new QHBoxLayout;steps->addStretch();QStringList stepNames={"01  Roteiro","02  Voz","03  Trilha","04  Resultado"};
- for(int i=0;i<4;i++){if(i){auto*line=new QLabel("────");line->setStyleSheet("color:#65519a;");steps->addWidget(line);}stepButtons[i]=smallButton(steps,stepNames[i],[this,i]{tabs->setCurrentIndex(i);});}steps->addStretch();l->addLayout(steps);
+ for(int i=0;i<4;i++){if(i){auto*line=new QLabel("────");studioStyle(line,"color:#65519a;");steps->addWidget(line);}stepButtons[i]=smallButton(steps,stepNames[i],[this,i]{tabs->setCurrentIndex(i);});}steps->addStretch();l->addLayout(steps);
  tabs=new QTabWidget;tabs->setDocumentMode(true);tabs->tabBar()->hide();l->addWidget(tabs,1);
  connect(tabs,&QTabWidget::currentChanged,this,[this](int i){updateSteps(i);if(auditionLabel)stopAudition();});
- auto*r=new QWidget;auto*rl=new QVBoxLayout(r);rl->setContentsMargins(22,10,22,8);rl->setSpacing(14);rl->addWidget(heading("Roteiro do comercial"));rl->addWidget(muted("Defina o briefing e prepare o texto que será gravado."));
- auto*scriptRow=new QHBoxLayout;rl->addLayout(scriptRow,1);scriptRow->setSpacing(14);
- QVBoxLayout* side;auto*sidebar=panel(side);sidebar->setMinimumWidth(280);sidebar->setMaximumWidth(340);scriptRow->addWidget(sidebar);
+ auto*r=new QWidget;auto*rl=new QVBoxLayout(r);rl->setContentsMargins(8,5,8,5);rl->setSpacing(7);rl->addWidget(heading("Roteiro do comercial"));rl->addWidget(muted("Defina o briefing e prepare o texto que será gravado."));
+ auto*scriptRow=new QHBoxLayout;rl->addLayout(scriptRow,1);scriptRow->setSpacing(8);
+ QVBoxLayout* side;auto*sidebar=panel(side);sidebar->setMinimumWidth(235);sidebar->setMaximumWidth(290);scriptRow->addWidget(sidebar);
  side->addWidget(heading("Briefing",16));side->addWidget(muted("Cliente, ofertas, datas e informações da campanha"));brief=new QLineEdit;brief->setPlaceholderText("Dados do comercial");side->addWidget(brief);side->addWidget(muted("Estilo de locução"));
  style=new QComboBox;style->addItems({"Promocional","Institucional","Emocional","Varejo","Natal","Black Friday","Carro de som"});side->addWidget(style);side->addWidget(muted("Duração aproximada"));targetSeconds=new QSpinBox;targetSeconds->setRange(10,120);targetSeconds->setValue(30);targetSeconds->setSuffix(" s");side->addWidget(targetSeconds);btn(side,"✦  Criar roteiro com IA",[this]{createScript(false);});btn(side,"Melhorar texto existente",[this]{createScript(true);});side->addStretch();side->addWidget(muted("A criação com IA é opcional. Você também pode escrever ou colar um texto manualmente."));
  QVBoxLayout* edit;auto*editor=panel(edit);scriptRow->addWidget(editor,1);auto*editHeader=new QHBoxLayout;edit->addLayout(editHeader);editHeader->addWidget(heading("Texto da locução",16));editHeader->addStretch();wordCount=muted("0 palavras");editHeader->addWidget(wordCount);
- text=new QPlainTextEdit;text->setPlaceholderText("Escreva aqui o texto que o locutor deverá ler…");text->setStyleSheet("QPlainTextEdit{font-size:16px;padding:14px;background:#191b23;line-height:1.4;}");edit->addWidget(text,1);
+ text=new QPlainTextEdit;text->setPlaceholderText("Escreva aqui o texto que o locutor deverá ler…");studioStyle(text,"QPlainTextEdit{font-size:16px;padding:14px;background:#191b23;line-height:1.4;}");edit->addWidget(text,1);
  connect(text,&QPlainTextEdit::textChanged,this,[this]{int words=text->toPlainText().simplified().split(' ',Qt::SkipEmptyParts).size();wordCount->setText(QString("%1 palavras  •  ~%2 s").arg(words).arg(int(std::ceil(words/2.3))));});
  edit->addWidget(muted("Tempo estimado a partir de 138 palavras por minuto. A duração real depende da interpretação."));
  auto*next=new QHBoxLayout;rl->addLayout(next);smallButton(next,"✦ AI Auto Producer",[this]{autoProducer();});next->addStretch();smallButton(next,"Próxima etapa: Voz  ›",[this]{tabs->setCurrentIndex(1);});tabs->addTab(r,"Roteiro");
- auto*v=new QWidget;auto*vl=new QVBoxLayout(v);vl->setContentsMargins(22,10,22,8);vl->setSpacing(9);vl->addWidget(heading("Voz"));vl->addWidget(muted("Escolha o locutor, ouça uma demonstração e gere a locução."));
+ auto*v=new QWidget;auto*vl=new QVBoxLayout(v);vl->setContentsMargins(8,5,8,5);vl->setSpacing(6);vl->addWidget(heading("Voz"));vl->addWidget(muted("Escolha o locutor, ouça uma demonstração e gere a locução."));
  auto*voiceColumns=new QHBoxLayout;vl->addLayout(voiceColumns,1);voiceColumns->setSpacing(8);auto*voiceBody=new QWidget;auto*vb=new QVBoxLayout(voiceBody);vb->setContentsMargins(0,0,0,0);vb->setSpacing(6);voiceColumns->addWidget(voiceBody,2);auto*voiceRight=new QWidget;auto*vr=new QVBoxLayout(voiceRight);vr->setContentsMargins(0,0,0,0);vr->setSpacing(6);voiceColumns->addWidget(voiceRight,2);
  QVBoxLayout* cat;vb->addWidget(panel(cat),1);auto*filters=new QHBoxLayout;cat->addLayout(filters);voiceSearch=new QLineEdit;voiceSearch->setPlaceholderText("Buscar voz ou locutor…");filters->addWidget(voiceSearch,2);voiceFilter=new QComboBox;voiceFilter->addItems({"Todas","Favoritos","Meus perfis","Replicadas"});filters->addWidget(voiceFilter);filters->addStretch();smallButton(filters,"+ Perfil",[this]{createVoiceProfile();});smallButton(filters,"Replicar",[this]{showReplication();});
  selectedVoice=muted("");cat->addWidget(selectedVoice);
@@ -1391,7 +1415,7 @@ public:
  connect(&auditionPlayer,&QMediaPlayer::errorOccurred,this,[this](QMediaPlayer::Error, const QString&err){msg("Falha na pré-escuta: "+err);});
  connect(voiceSearch,&QLineEdit::textChanged,this,[this]{refreshVoiceCards();});connect(voiceFilter,&QComboBox::currentIndexChanged,this,[this](int){refreshVoiceCards();});connect(ttsVoice,&QComboBox::currentTextChanged,this,[this](const QString&){profileId.clear();refreshVoiceCards();});
  readVoicePreferences();refreshVoiceCards();refreshTakes();
- auto*t=new QWidget;auto*tl=new QVBoxLayout(t);tl->setContentsMargins(22,10,22,8);tl->setSpacing(9);tl->addWidget(heading("Trilha e efeitos"));tl->addWidget(muted("Escolha a ambientação sonora, faça a pré-escuta e ajuste a mixagem."));
+ auto*t=new QWidget;auto*tl=new QVBoxLayout(t);tl->setContentsMargins(8,5,8,5);tl->setSpacing(6);tl->addWidget(heading("Trilha e efeitos"));tl->addWidget(muted("Escolha a ambientação sonora, faça a pré-escuta e ajuste a mixagem."));
  QVBoxLayout* library;tl->addWidget(panel(library),3);auto*libTitle=new QHBoxLayout;library->addLayout(libTitle);libTitle->addWidget(heading("Biblioteca de áudio",16));libTitle->addStretch();libraryInfo=muted("");libTitle->addWidget(libraryInfo);
  auto*filtersLib=new QHBoxLayout;library->addLayout(filtersLib);librarySearch=new QLineEdit;librarySearch->setPlaceholderText("Buscar na biblioteca…");filtersLib->addWidget(librarySearch,2);libraryFilter=new QComboBox;libraryFilter->addItems({"Todos","Trilhas","Efeitos","Favoritos"});filtersLib->addWidget(libraryFilter);libraryCategory=new QComboBox;libraryCategory->addItems({"Trilha","Efeito"});filtersLib->addWidget(libraryCategory);smallButton(filtersLib,"+ Arquivos",[this]{addLibraryFiles(false);});smallButton(filtersLib,"+ Pasta",[this]{addLibraryFiles(true);});
  libraryTable=new QTableWidget(0,4);libraryTable->setHorizontalHeaderLabels({"Nome do áudio","Categoria","★","Arquivo"});libraryTable->horizontalHeader()->setSectionResizeMode(0,QHeaderView::Stretch);for(int i=1;i<4;i++)libraryTable->horizontalHeader()->setSectionResizeMode(i,QHeaderView::ResizeToContents);libraryTable->verticalHeader()->hide();libraryTable->setEditTriggers(QAbstractItemView::NoEditTriggers);libraryTable->setSelectionMode(QAbstractItemView::SingleSelection);libraryTable->setSelectionBehavior(QAbstractItemView::SelectRows);libraryTable->setMinimumHeight(150);library->addWidget(libraryTable,1);
@@ -1403,7 +1427,7 @@ public:
  auto*mixGrid=new QGridLayout;mixBox->addLayout(mixGrid);auto gainControl=[this,mixGrid](QString title,int track,int row,int col,int initial){auto*label=muted(title);mixGrid->addWidget(label,row,col);auto*slide=new QSlider(Qt::Horizontal);slide->setRange(-40,12);slide->setValue(initial);mixGrid->addWidget(slide,row,col+1);auto*db=muted(QString::number(initial)+" dB");mixGrid->addWidget(db,row,col+2);connect(slide,&QSlider::valueChanged,this,[db](int v){db->setText(QString::number(v)+" dB");});auto*apply=new QPushButton("Aplicar");mixGrid->addWidget(apply,row,col+3);connect(apply,&QPushButton::clicked,this,[this,slide,track]{adjustTrackGain(track,slide->value());});};
  gainControl("Voz",0,0,0,0);gainControl("Trilha",1,0,4,-14);gainControl("Efeitos",2,1,0,-8);
  auto*mixActions=new QHBoxLayout;mixBox->addLayout(mixActions);smallButton(mixActions,"Importar direto",[this]{importAudio(1);});smallButton(mixActions,"Importar efeito",[this]{importAudio(2);});mixActions->addStretch();smallButton(mixActions,"▶ Prévia do spot",[this]{play();});smallButton(mixActions,"Parar",[this]{player.stop();stopAudition();});smallButton(mixActions,"✦ Auto Producer",[this]{autoProducer();});
- auto*trailNext=new QHBoxLayout;tl->addLayout(trailNext);smallButton(trailNext,"‹ Voz",[this]{tabs->setCurrentIndex(1);});trailNext->addStretch();smallButton(trailNext,"Próxima etapa: Resultado  ›",[this]{tabs->setCurrentIndex(3);});tabs->addTab(t,"Trilha");
+ auto*trailNext=new QHBoxLayout;tl->addLayout(trailNext);smallButton(trailNext,"‹ Voz",[this]{tabs->setCurrentIndex(1);});trailNext->addStretch();smallButton(trailNext,"Abrir editor",[this]{tabs->setCurrentIndex(3);});smallButton(trailNext,"Resultado rápido ›",[this]{quickResult();});tabs->addTab(t,"Trilha");
  auto*m=new QWidget;editorPage=m;auto*ml=new QVBoxLayout(m);ml->setContentsMargins(4,2,4,2);ml->setSpacing(4);
  auto*tools=new QHBoxLayout;ml->addLayout(tools);smallButton(tools,"+ Voz",[this]{importAudio(0);});smallButton(tools,"+ Trilha",[this]{importAudio(1);});smallButton(tools,"+ Efeito",[this]{importAudio(2);});undoButton=smallButton(tools,"↶ Desfazer",[this]{restoreEdit(false);});redoButton=smallButton(tools,"↷ Refazer",[this]{restoreEdit(true);});smallButton(tools,"✂ Dividir (T)",[this]{splitClip();});smallButton(tools,"Duplicar",[this]{duplicateClip();});smallButton(tools,"Excluir",[this]{deleteClip();});tools->addStretch();smallButton(tools,"✦ Assistente IA",[this]{assistantEdit();});updateUndo();
  auto*viewTools=new QHBoxLayout;ml->addLayout(viewTools);editTime=heading("00:00.000",17);viewTools->addWidget(editTime);selectionInfo=muted("Sem seleção de trecho");viewTools->addWidget(selectionInfo);viewTools->addStretch();auto*rangeBox=new QCheckBox("Selecionar trecho");viewTools->addWidget(rangeBox);connect(rangeBox,&QCheckBox::toggled,this,[this](bool v){timeline->regionMode=v;timeline->clearRange();});auto*snapBox=new QCheckBox("Encaixe 0,05 s");snapBox->setChecked(true);viewTools->addWidget(snapBox);viewTools->addWidget(muted("Zoom"));zoomSlider=new QSlider(Qt::Horizontal);zoomSlider->setRange(1,17);zoomSlider->setValue(1);zoomSlider->setMaximumWidth(160);viewTools->addWidget(zoomSlider);
@@ -1430,7 +1454,7 @@ public:
  editMenu->addAction("Atalhos do editor",[this]{QMessageBox::information(this,"Atalhos","Espaço: play/stop\nT: dividir\nRoda ou ↑/↓: zoom\n←/→: cursor\nShift+arrastar: selecionar\nDelete: excluir\nCtrl+Z/Y: desfazer/refazer");});
  smallButton(tools,"Processador",[this]{processorDialog->show();processorDialog->raise();processorDialog->activateWindow();});
  updateProcessorGraph();
- auto*bar=new QHBoxLayout;ml->addLayout(bar);btn(bar,"▶ Do início",[this]{play();});btn(bar,"▶ / ■ Espaço",[this]{toggleEditorPlayback();});btn(bar,"Parar",[this]{stopKeepCursor();});btn(bar,"Auto Mix & Master",[this]{autoProducer();});btn(bar,"Exportar voz",[this]{exportMaster(true);});btn(bar,"Master & Export",[this]{exportMaster(false);});tabs->addTab(m,"04  Resultado / Editor");apiPage();qApp->installEventFilter(this);
+ auto*bar=new QHBoxLayout;ml->addLayout(bar);btn(bar,"▶ Do início",[this]{play();});btn(bar,"▶ / ■ Espaço",[this]{toggleEditorPlayback();});btn(bar,"Parar",[this]{stopKeepCursor();});btn(bar,"Auto Mix & Master",[this]{autoProducer();});btn(bar,"Exportar voz",[this]{exportMaster(true);});smallButton(bar,"Resultado rápido",[this]{quickResult();});btn(bar,"Master & Export",[this]{exportMaster(false);});tabs->addTab(m,"04  Resultado / Editor");apiPage();qApp->installEventFilter(this);
  auto*autosave=new QTimer(this);autosave->setInterval(30000);connect(autosave,&QTimer::timeout,this,[this]{if(projectActive&&!busy)saveCurrent();});autosave->start();
  connect(&player,&QMediaPlayer::positionChanged,this,[this](qint64 ms){if(pendingSeek<0&&player.playbackState()!=QMediaPlayer::StoppedState){timeline->pos=ms/1000.;updateCursor(timeline->pos);timeline->update();}});connect(&player,&QMediaPlayer::mediaStatusChanged,this,[this](QMediaPlayer::MediaStatus status){if(pendingSeek>=0&&(status==QMediaPlayer::LoadedMedia||status==QMediaPlayer::BufferedMedia)){qint64 target=pendingSeek;pendingSeek=-1;player.setPosition(std::min(target,player.duration()));timeline->pos=double(std::min(target,player.duration()))/1000.;updateCursor(timeline->pos);timeline->update();}});connect(&player,&QMediaPlayer::errorOccurred,this,[this](QMediaPlayer::Error,const QString& error){pendingSeek=-1;msg("Falha na reprodução: "+error);});
  connect(preset,&QComboBox::currentIndexChanged,this,[this](int i){setProcessorPreset(i);});updateSteps(0);pages->setCurrentWidget(homePage);populateBoard();msg("Pronto • projetos e edição offline");
@@ -1463,5 +1487,5 @@ int main(int argc,char**argv){
   Clip decoded;QString path=tmp.filePath("test.wav");return writeWav(path,samples)&&loadWav(path,decoded)&&decoded.pcm.size()==samples.size()&&clips[0].pcm==c.pcm?0:5;
  }
  if(app.arguments().contains("--self-test-mp3")){QTemporaryDir folder;std::vector<float> tone(size_t(RATE)*2);for(int i=0;i<RATE;i++){float v=.15f*std::sin(i*6.283185307179586*440/RATE);tone[size_t(i)*2]=tone[size_t(i)*2+1]=v;}QString error,path=folder.filePath("test.mp3");return writeMp3(path,tone,320,error)&&QFileInfo(path).size()>1024?0:10;}
- app.setStyle("Fusion");app.setStyleSheet("QWidget{background:#191b23;color:#e8e8ef;font-size:13px;} QLineEdit,QPlainTextEdit,QComboBox,QDoubleSpinBox,QTableWidget{background:#242733;border:1px solid #393b48;border-radius:5px;padding:5px;} QPushButton{background:#6b4de1;color:white;border:0;border-radius:5px;padding:8px 14px;} QPushButton:hover{background:#8567f1;} QTabWidget::tab-bar{alignment:center;} QTabBar::tab{background:#252733;padding:12px 34px;margin:3px;border-radius:5px;} QTabBar::tab:selected{background:#7254e6;} QTabWidget::pane{border:0;} QGroupBox{border:1px solid #393b48;border-radius:7px;margin-top:12px;padding:8px;} QGroupBox::title{subcontrol-origin:margin;left:12px;} QHeaderView::section{background:#303342;padding:5px;border:0;} QWidget#panel,QWidget#boardColumn{background:#22242e;border:1px solid #30323d;border-radius:9px;} QPushButton#projectCard{background:#2b2e39;border:1px solid #3b3c48;border-radius:8px;color:#eee;text-align:left;padding:13px;font-size:13px;} QPushButton#projectCard:hover{background:#343047;border-color:#9b7cf6;} QWidget#voiceCard{background:#262832;border:1px solid #363843;border-radius:6px;} QPushButton#voiceChoice{background:transparent;color:#dedee8;text-align:left;font-weight:600;padding:5px;} QPushButton#voiceChoice:checked{background:#3b305c;color:#fff;border:1px solid #8b6bf1;} QPushButton#iconButton{background:#30323e;color:#c6b5ff;padding:4px;} QPushButton#iconButton:hover{background:#6248bc;} QScrollArea{border:0;} QScrollBar:vertical{background:#20212b;width:10px;border:0;} QScrollBar::handle:vertical{background:#555369;border-radius:4px;min-height:26px;} QScrollBar::add-line:vertical,QScrollBar::sub-line:vertical{height:0;} QSlider::groove:horizontal{height:5px;background:#3b3d4c;border-radius:2px;} QSlider::handle:horizontal{background:#ad92ff;width:13px;margin:-5px 0;border-radius:6px;} QPushButton:disabled{background:#30313c;color:#777988;} QTableWidget::item:selected{background:#493875;color:white;} QLineEdit,QComboBox,QSpinBox{min-height:23px;}");Studio w;if(app.arguments().contains("--self-test-ui")){w.show();app.processEvents();return 0;}w.show();return app.exec();
+ app.setStyle("Fusion");{QSettings cfg("Catarina","SpotStudioAI");studioLight=cfg.value("appearance/light",true).toBool();}if(studioLight){QPalette palette;palette.setColor(QPalette::Window,QColor("#f7f7fa"));palette.setColor(QPalette::WindowText,QColor("#242537"));palette.setColor(QPalette::Base,Qt::white);palette.setColor(QPalette::Text,QColor("#242537"));palette.setColor(QPalette::Highlight,QColor("#6440d1"));palette.setColor(QPalette::HighlightedText,Qt::white);app.setPalette(palette);app.setStyleSheet(R"QSS(QWidget{background:#f7f7fa;color:#242537;font-size:13px;} QLabel{background:transparent;} QLineEdit,QPlainTextEdit,QComboBox,QDoubleSpinBox,QSpinBox,QTableWidget{background:#ffffff;color:#242537;border:1px solid #d9dae4;border-radius:5px;padding:4px;selection-background-color:#ddd3fa;selection-color:#25184f;} QLineEdit:focus,QPlainTextEdit:focus,QComboBox:focus,QDoubleSpinBox:focus,QSpinBox:focus{border:1px solid #7048db;} QPushButton{background:#5d38cf;color:white;border:1px solid #5d38cf;border-radius:5px;padding:6px 10px;font-weight:500;} QPushButton:hover{background:#7048e3;} QPushButton:pressed{background:#4925b0;} QPushButton:disabled{background:#ebebf0;color:#9293a0;border-color:#e3e3ea;} QWidget#panel{background:#ffffff;border:1px solid #e0e1ea;border-radius:8px;} QWidget#boardColumn{background:#f1f1f6;border:1px solid #e2e2eb;border-radius:7px;} QPushButton#projectCard{background:#eee9fc;border:1px solid #d5c8f9;border-left:3px solid #6940d4;border-radius:6px;color:#30224c;text-align:left;padding:9px;font-size:13px;} QPushButton#projectCard:hover{background:#e4dbfc;border-color:#7852e0;} QWidget#voiceCard{background:#faf9fe;border:1px solid #e4dff2;border-radius:5px;} QPushButton#voiceChoice{background:transparent;color:#29283b;text-align:left;font-weight:600;padding:4px;border:1px solid transparent;} QPushButton#voiceChoice:checked{background:#e8e0fc;color:#4d2cb9;border:1px solid #9270e9;} QPushButton#iconButton{background:#eee9fa;color:#5634c5;padding:3px;border:1px solid #ddd4f3;} QPushButton#iconButton:hover{background:#ded2fa;} QTabWidget::pane,QScrollArea{border:0;} QHeaderView::section{background:#f1f1f6;color:#4d4e62;padding:5px;border:0;border-bottom:1px solid #dbdce6;} QTableWidget{gridline-color:#e7e7ee;alternate-background-color:#f7f7fb;} QTableWidget::item:selected{background:#e5dcfb;color:#392283;} QScrollBar:vertical{background:#f1f1f5;width:10px;border:0;} QScrollBar::handle:vertical{background:#c3bfd2;border-radius:4px;min-height:26px;} QScrollBar::add-line:vertical,QScrollBar::sub-line:vertical{height:0;} QSlider::groove:horizontal{height:5px;background:#dcd9e8;border-radius:2px;} QSlider::sub-page:horizontal{background:#7653df;border-radius:2px;} QSlider::handle:horizontal{background:#5d38cf;width:13px;margin:-5px 0;border-radius:6px;} QCheckBox{background:transparent;spacing:6px;} QCheckBox::indicator{width:15px;height:15px;} QCheckBox::indicator:unchecked{background:#fff;border:1px solid #9c9bac;border-radius:3px;} QGroupBox{border:1px solid #dddde6;border-radius:7px;margin-top:10px;padding:7px;} QGroupBox::title{subcontrol-origin:margin;left:10px;} QMenu{background:white;color:#242537;border:1px solid #dcdce5;padding:4px;} QMenu::item{padding:6px 18px;} QMenu::item:selected{background:#eae2fc;color:#4c2cb4;} QLineEdit,QComboBox,QSpinBox{min-height:21px;})QSS");}else app.setStyleSheet("QWidget{background:#191b23;color:#e8e8ef;font-size:13px;} QLineEdit,QPlainTextEdit,QComboBox,QDoubleSpinBox,QTableWidget{background:#242733;border:1px solid #393b48;border-radius:5px;padding:5px;} QPushButton{background:#6b4de1;color:white;border:0;border-radius:5px;padding:8px 14px;} QPushButton:hover{background:#8567f1;} QTabWidget::tab-bar{alignment:center;} QTabBar::tab{background:#252733;padding:12px 34px;margin:3px;border-radius:5px;} QTabBar::tab:selected{background:#7254e6;} QTabWidget::pane{border:0;} QGroupBox{border:1px solid #393b48;border-radius:7px;margin-top:12px;padding:8px;} QGroupBox::title{subcontrol-origin:margin;left:12px;} QHeaderView::section{background:#303342;padding:5px;border:0;} QWidget#panel,QWidget#boardColumn{background:#22242e;border:1px solid #30323d;border-radius:9px;} QPushButton#projectCard{background:#2b2e39;border:1px solid #3b3c48;border-radius:8px;color:#eee;text-align:left;padding:13px;font-size:13px;} QPushButton#projectCard:hover{background:#343047;border-color:#9b7cf6;} QWidget#voiceCard{background:#262832;border:1px solid #363843;border-radius:6px;} QPushButton#voiceChoice{background:transparent;color:#dedee8;text-align:left;font-weight:600;padding:5px;} QPushButton#voiceChoice:checked{background:#3b305c;color:#fff;border:1px solid #8b6bf1;} QPushButton#iconButton{background:#30323e;color:#c6b5ff;padding:4px;} QPushButton#iconButton:hover{background:#6248bc;} QScrollArea{border:0;} QScrollBar:vertical{background:#20212b;width:10px;border:0;} QScrollBar::handle:vertical{background:#555369;border-radius:4px;min-height:26px;} QScrollBar::add-line:vertical,QScrollBar::sub-line:vertical{height:0;} QSlider::groove:horizontal{height:5px;background:#3b3d4c;border-radius:2px;} QSlider::handle:horizontal{background:#ad92ff;width:13px;margin:-5px 0;border-radius:6px;} QPushButton:disabled{background:#30313c;color:#777988;} QTableWidget::item:selected{background:#493875;color:white;} QLineEdit,QComboBox,QSpinBox{min-height:23px;}");Studio w;if(app.arguments().contains("--self-test-ui")){w.show();app.processEvents();return 0;}w.show();return app.exec();
 }
