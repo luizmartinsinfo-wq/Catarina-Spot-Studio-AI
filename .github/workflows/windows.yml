@@ -69,7 +69,7 @@ jobs:
           [Setup]
           AppId={{E72E8594-8B9D-40D4-A136-6E62D890A809}
           AppName=Catarina Spot Studio
-          AppVersion=0.15
+          AppVersion=0.16
           AppPublisher=Catarina
           DefaultDirName={localappdata}\Programs\Catarina Spot Studio
           DefaultGroupName=Catarina Spot Studio
@@ -78,7 +78,7 @@ jobs:
           ArchitecturesAllowed=x64compatible
           ArchitecturesInstallIn64BitMode=x64compatible
           OutputDir=setup
-          OutputBaseFilename=Catarina-Spot-Studio-R15-Setup-x64
+          OutputBaseFilename=Catarina-Spot-Studio-R16-Setup-x64
           SetupIconFile=spotstudio.ico
           UninstallDisplayIcon={app}\CatarinaSpotStudio.exe
           Compression=lzma2
@@ -103,6 +103,6 @@ jobs:
       - name: Publish installer
         uses: actions/upload-artifact@v4
         with:
-          name: Catarina-Spot-Studio-R15-Instalador-Windows-x64
+          name: Catarina-Spot-Studio-R16-Instalador-Windows-x64
           path: setup/*.exe
           if-no-files-found: error
